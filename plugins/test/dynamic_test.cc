@@ -16,8 +16,13 @@
 
 #include "test/dynamic_test.h"
 
+#include <memory>
+#include <string>
+#include <vector>
+
 #include <boost/filesystem/path.hpp>
 
+#include "absl/random/distributions.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/substitute.h"
 #include "benchmark/benchmark.h"
@@ -34,6 +39,7 @@
 
 namespace service_extensions_samples {
 namespace {
+
 // Helper to read data from a path which may be relative to the test config.
 absl::StatusOr<std::string> ReadContent(const std::string& path,
                                         const pb::Env& env) {
@@ -118,6 +124,141 @@ class LogTestBounds {
  private:
   ContextOptions& options_;
 };
+
+// Class that manages the state for an additional stream running in a
+// benchmark.
+class AdditionalStream {
+ public:
+  enum class NextAction {
+    kCreate,
+    kSendRequestHeaders,
+    kSendRequestBody,
+    kSendResponseHeaders,
+    kSendResponseBody,
+    kDestroy,
+  };
+
+  AdditionalStream(std::shared_ptr<proxy_wasm::PluginHandleBase> handle,
+                   const pb::Test* cfg,
+                   const TestHttpContext::Headers* request_headers,
+                   const TestHttpContext::Headers* response_headers,
+                   const std::vector<std::string>* request_body_chunks,
+                   const std::vector<std::string>* response_body_chunks)
+      : handle_(handle),
+        cfg_(*cfg),
+        request_headers_(request_headers),
+        response_headers_(response_headers),
+        request_body_chunks_(request_body_chunks),
+        response_body_chunks_(response_body_chunks) {}
+  AdditionalStream(AdditionalStream&& other) = default;
+  ~AdditionalStream() = default;
+
+  // Advance the state of the AdditionalStream, e.g. by writing headers or a
+  // body chunk.
+  absl::Status Advance();
+
+  NextAction next_action() { return next_action_; }
+
+ private:
+  std::shared_ptr<proxy_wasm::PluginHandleBase> handle_;
+  const pb::Test& cfg_;
+
+  // These fields are owned by the caller, and assumed to remain valid and not
+  // change over the lifetime of the AdditionalStream.
+  const TestHttpContext::Headers* request_headers_;
+  const TestHttpContext::Headers* response_headers_;
+  const std::vector<std::string>* request_body_chunks_;
+  const std::vector<std::string>* response_body_chunks_;
+
+  // Mutable fields that change as the stream advances state.
+  std::deque<std::string> remaining_request_body_chunks_;
+  std::deque<std::string> remaining_response_body_chunks_;
+  std::unique_ptr<TestHttpContext> stream_;
+  NextAction next_action_ = NextAction::kCreate;
+};
+
+absl::Status AdditionalStream::Advance() {
+  while (true) {  // cycle through actions until one is performed
+    switch (next_action_) {
+      case NextAction::kCreate:
+        stream_ = std::make_unique<TestHttpContext>(handle_, &cfg_);
+        if (request_body_chunks_ != nullptr) {
+          remaining_request_body_chunks_.assign(request_body_chunks_->begin(),
+                                                request_body_chunks_->end());
+        }
+        if (response_body_chunks_ != nullptr) {
+          remaining_response_body_chunks_.assign(response_body_chunks_->begin(),
+                                                 response_body_chunks_->end());
+        }
+        next_action_ = NextAction::kSendRequestHeaders;
+        return absl::OkStatus();
+
+      case NextAction::kSendRequestHeaders: {
+        if (request_headers_ == nullptr) {
+          next_action_ = NextAction::kSendRequestBody;
+          continue;
+        }
+        auto res = stream_->SendRequestHeaders(*request_headers_);
+        benchmark::DoNotOptimize(res);
+        next_action_ = NextAction::kSendRequestBody;
+        return handle_->wasm()->isFailed() ? absl::InternalError("VM failed!")
+                                           : absl::OkStatus();
+      }
+
+      case NextAction::kSendRequestBody: {
+        if (!remaining_request_body_chunks_.empty()) {
+          std::string chunk = std::move(remaining_request_body_chunks_.front());
+          remaining_request_body_chunks_.pop_front();
+          auto res = stream_->SendRequestBody(
+              chunk, /*end_of_stream=*/remaining_request_body_chunks_.empty());
+          benchmark::DoNotOptimize(res);
+          return handle_->wasm()->isFailed() ? absl::InternalError("VM failed!")
+                                             : absl::OkStatus();
+        }
+        next_action_ = NextAction::kSendResponseHeaders;
+        continue;
+      }
+
+      case NextAction::kSendResponseHeaders: {
+        if (response_headers_ == nullptr) {
+          next_action_ = NextAction::kSendResponseBody;
+          continue;
+        }
+        auto res = stream_->SendResponseHeaders(*response_headers_);
+        benchmark::DoNotOptimize(res);
+        next_action_ = NextAction::kSendResponseBody;
+        return handle_->wasm()->isFailed() ? absl::InternalError("VM failed!")
+                                           : absl::OkStatus();
+      }
+
+      case NextAction::kSendResponseBody: {
+        if (!remaining_response_body_chunks_.empty()) {
+          std::string chunk =
+              std::move(remaining_response_body_chunks_.front());
+          remaining_response_body_chunks_.pop_front();
+          auto res = stream_->SendResponseBody(
+              chunk, /*end_of_stream=*/remaining_response_body_chunks_.empty());
+          benchmark::DoNotOptimize(res);
+          return handle_->wasm()->isFailed() ? absl::InternalError("VM failed!")
+                                             : absl::OkStatus();
+        }
+        next_action_ = NextAction::kDestroy;
+        continue;
+      }
+
+      case NextAction::kDestroy:
+        stream_.reset();
+        next_action_ = NextAction::kCreate;
+        return handle_->wasm()->isFailed() ? absl::InternalError("VM failed!")
+                                           : absl::OkStatus();
+
+      default:
+        return absl::InternalError(
+            absl::StrCat("Unexpected next_action_: ", next_action_));
+    }
+  }
+}
+
 }  // namespace
 
 absl::StatusOr<std::shared_ptr<proxy_wasm::PluginHandleBase>>
@@ -187,7 +328,7 @@ void DynamicTest::TestBody() {
   CheckSideEffects("plugin_init", cfg_.plugin_init(), *root_context);
 
   // Initialize stream.
-  auto stream = TestHttpContext(handle);
+  auto stream = TestHttpContext(handle, &cfg_);
   ASSERT_VM_HEALTH("stream_init", handle, stream);
   CheckSideEffects("stream_init", cfg_.stream_init(), stream);
 
@@ -200,13 +341,12 @@ void DynamicTest::TestBody() {
     ASSERT_VM_HEALTH("request_headers", handle, stream);
     CheckPhaseResults("request_headers", invoke.result(), stream, res);
   }
-auto run_body_test = [&handle, &stream, this](
+  auto run_body_test = [&handle, &stream, this](
                            std::string phase,
                            google::protobuf::RepeatedPtrField<pb::Invocation>
                                invocations,
                            auto invoke_wasm) {
-    if (invocations.empty()) return;
-
+    if (invocations.size() == 0) return;
     auto body_chunking_plan = cfg_.body_chunking_plan_case();
     if (invocations.size() != 1 &&
         body_chunking_plan !=
@@ -215,55 +355,29 @@ auto run_body_test = [&handle, &stream, this](
           << "Cannot specify body_chunking_plan with multiple body invocations";
       return;
     }
-
     for (const pb::Invocation& invocation : invocations) {
-      absl::StatusOr<std::string> complete_input_body_status =
+      TestHttpContext::Result body_result = TestHttpContext::Result{};
+      absl::StatusOr<std::string> complete_input_body =
           ParseBodyInput(invocation.input());
-      if (!complete_input_body_status.ok()) {
-        FAIL() << complete_input_body_status.status().ToString();
-        return;
+      if (!complete_input_body.ok()) {
+        FAIL() << complete_input_body.status();
       }
-      const std::string& complete_input_body = *complete_input_body_status;
 
       std::vector<std::string> chunks;
       if (body_chunking_plan !=
           pb::Test::BodyChunkingPlanCase::BODY_CHUNKING_PLAN_NOT_SET) {
-        chunks = ChunkBody(complete_input_body, cfg_);
+        chunks = ChunkBody(*complete_input_body, cfg_);
       } else {
-        chunks = {complete_input_body};
+        chunks = {*complete_input_body};
       }
-
-      TestHttpContext::Result final_phase_result = TestHttpContext::Result{};
-      std::string accumulated_body_str;
-
-      for (size_t i = 0; i < chunks.size(); ++i) {
-        bool is_last_chunk = (i == chunks.size() - 1);
-        std::string current_chunk_data = chunks[i];
-        TestHttpContext::Result chunk_res = invoke_wasm(std::move(current_chunk_data), is_last_chunk);
+      for (int i = 0; i < chunks.size(); ++i) {
+        // When there are no trailers, the last body chunk is end of stream.
+        TestHttpContext::Result res =
+            invoke_wasm(std::move(chunks[i]), i == chunks.size() - 1);
         ASSERT_VM_HEALTH(phase, handle, stream);
-
-        bool filter_stopped_this_chunk = false;
-        if (phase == "request_body" || phase == "response_body") {
-            filter_stopped_this_chunk = chunk_res.body_status != proxy_wasm::FilterDataStatus::Continue;
-        }
-
-        if (chunk_res.http_code != 0 || filter_stopped_this_chunk) {
-          final_phase_result = chunk_res;
-          break;
-        } else {
-          accumulated_body_str.append(chunk_res.body);
-          final_phase_result.body_status = chunk_res.body_status;
-        }
+        body_result.body = body_result.body.append(res.body);
       }
-
-      if (final_phase_result.http_code == 0 &&
-          ( (phase == "request_body" || phase == "response_body") &&
-             final_phase_result.body_status == proxy_wasm::FilterDataStatus::Continue)
-         ) {
-        final_phase_result.body = accumulated_body_str;
-      }
-
-      CheckPhaseResults(phase, invocation.result(), stream, final_phase_result);
+      CheckPhaseResults(phase, invocation.result(), stream, body_result);
     }
   };
 
@@ -321,6 +435,7 @@ void DynamicTest::EmitStats(benchmark::State& state,
   state.counters["LogsSizeB"] =
       benchmark::Counter(context.logging_bytes(), benchmark::Counter::kDefaults,
                          benchmark::Counter::kIs1024);
+  state.counters["LogEntries"] = context.logging_entries();
   state.counters["WasmSizeB"] = benchmark::Counter(
       std::filesystem::file_size(env_.wasm_path()),
       benchmark::Counter::kDefaults, benchmark::Counter::kIs1024);
@@ -365,10 +480,19 @@ void DynamicTest::BenchStreamLifecycle(benchmark::State& state) {
   BM_RETURN_IF_ERROR(plugin_init);
   BM_RETURN_IF_FAILED(handle);
 
+  std::vector<AdditionalStream> additional_streams;
+  for (int i = 0; i < env_.num_additional_streams(); ++i) {
+    additional_streams.emplace_back(handle, &cfg_, /*request_headers=*/nullptr,
+                                    /*response_headers=*/nullptr,
+                                    /*request_body_chunks=*/nullptr,
+                                    /*response_body_chunks=*/nullptr);
+    BM_RETURN_IF_ERROR(additional_streams.back().Advance());
+  }
+
   // Benchmark stream initialization and teardown.
   bool first = true;
   for (auto _ : state) {
-    auto stream = TestHttpContext(handle);
+    auto stream = TestHttpContext(handle, &cfg_);
     benchmark::DoNotOptimize(stream);
     BM_RETURN_IF_FAILED(handle);
     stream.TearDown();
@@ -411,16 +535,44 @@ void DynamicTest::BenchHttpHandlers(benchmark::State& state) {
       PrepBodyCallbackBenchmark(cfg_, cfg_.response_body());
   BM_RETURN_IF_ERROR(response_body_chunks.status());
 
+  std::vector<AdditionalStream> additional_streams;
+  for (int i = 0; i < env_.num_additional_streams(); ++i) {
+    additional_streams.emplace_back(
+        handle, &cfg_,
+        request_headers.has_value() ? &*request_headers : nullptr,
+        response_headers.has_value() ? &*response_headers : nullptr,
+        &*request_body_chunks, &*response_body_chunks);
+    // Advance twice, once to create the TestHttpContext and once to perform
+    // an HTTP handler callback.
+    BM_RETURN_IF_ERROR(additional_streams.back().Advance());
+    BM_RETURN_IF_ERROR(additional_streams.back().Advance());
+  }
+
+  int additional_stream_advance_rate =
+    (env_.additional_stream_advance_rate() > 0)
+          ? env_.additional_stream_advance_rate()
+          : 3;
+
   std::optional<TestHttpContext> stream;
   for (auto _ : state) {
     // Pausing timing is not recommended. One way we could avoid it:
     // - include stream context create/destroy cost in handler benchmarks
     // - don't hand ownership of body chunks to stream context
     state.PauseTiming();
-    stream.emplace(handle);  // create/destroy TestHttpContext
+    stream.emplace(handle, &cfg_);  // create/destroy TestHttpContext
     std::vector<std::string> request_body_chunks_copies = *request_body_chunks;
     std::vector<std::string> response_body_chunks_copies =
         *response_body_chunks;
+
+    // Advance a fraction of additional streams, if present.
+    if (!additional_streams.empty()) {
+      for (int i = 0; i < additional_stream_advance_rate; ++i) {
+        BM_RETURN_IF_ERROR(
+            additional_streams[absl::Uniform(bitgen_, 0U,
+                                             additional_streams.size())]
+                .Advance());
+      }
+    }
     state.ResumeTiming();
 
     if (request_headers) {
@@ -428,7 +580,7 @@ void DynamicTest::BenchHttpHandlers(benchmark::State& state) {
       benchmark::DoNotOptimize(res);
       BM_RETURN_IF_FAILED(handle);
     }
-    for (size_t i = 0; i < request_body_chunks_copies.size(); ++i) {
+    for (int i = 0; i < request_body_chunks_copies.size(); ++i) {
       std::string& body = request_body_chunks_copies[i];
       auto res = stream->SendRequestBody(
         std::move(body), i == request_body_chunks_copies.size() - 1);
@@ -440,7 +592,7 @@ void DynamicTest::BenchHttpHandlers(benchmark::State& state) {
       benchmark::DoNotOptimize(res);
       BM_RETURN_IF_FAILED(handle);
     }
-    for (size_t i = 0; i < response_body_chunks_copies.size(); ++i) {
+    for (int i = 0; i < response_body_chunks_copies.size(); ++i) {
       std::string& body = response_body_chunks_copies[i];
       auto res = stream->SendResponseBody(
         std::move(body), i == response_body_chunks_copies.size() - 1);
@@ -449,16 +601,6 @@ void DynamicTest::BenchHttpHandlers(benchmark::State& state) {
     }
   }
 
-  // TODO: the above doesn't give a realistic view of memory usage under load,
-  // because in a real environment there may be many streams in flight, each
-  // storing some state between callbacks. Consider:
-  //
-  // 1. Holding a configurable number of open streams. This would capture any
-  // state accumulated (and not cleaned up) per stream.
-  //
-  // 2. Interleaving callbacks for those open streams. This would capture any
-  // ephemeral state in each stream (combined allocation peaks). This might
-  // throw off benchmark times.
   EmitStats(state, *handle, *stream);
 }
 
@@ -511,55 +653,27 @@ void DynamicTest::CheckPhaseResults(const std::string& phase,
     }
   }
   // Check body content.
-  for (const auto& expectation_matcher : expect.body()) {
-      std::string body_for_assertion = result.body;
-
-      // WORKAROUND: If expecting an exact match, and the Wasm filter did not send
-      // an immediate response, check if the actual body from result.body is longer
-      // than the expected exact string but starts with it. If so, truncate the
-      // actual body to the expected length. This handles a suspected issue where
-      // the test framework's representation of the modified buffer in result.body
-      // might not be correctly sized down after Wasm calls
-      // set_http_response_body (or set_http_request_body) to shrink the buffer
-      // and returns Action::Continue.
-      if (expectation_matcher.has_exact() && result.http_code == 0) {
-          const std::string& expected_exact_value = expectation_matcher.exact();
-          if (body_for_assertion.length() > expected_exact_value.length() &&
-              body_for_assertion.rfind(expected_exact_value, 0) == 0) {
-              body_for_assertion = body_for_assertion.substr(0, expected_exact_value.length());
-          }
-      }
-      FindString(phase, "body", expectation_matcher, {body_for_assertion});
+  for (const auto& match : expect.body()) {
+    FindString(phase, "body", match, {result.body});
   }
-
   // Check immediate response.
-  bool wasm_filter_continued = false;
-  int actual_filter_status_value = 0;
-
-  if (phase == "request_headers" || phase == "response_headers") {
-    wasm_filter_continued = result.header_status == proxy_wasm::FilterHeadersStatus::Continue ||
-                            result.header_status == proxy_wasm::FilterHeadersStatus::ContinueAndEndStream;
-    actual_filter_status_value = static_cast<int32_t>(result.header_status);
-  } else if (phase == "request_body" || phase == "response_body") {
-    wasm_filter_continued = result.body_status == proxy_wasm::FilterDataStatus::Continue;
-    actual_filter_status_value = static_cast<int32_t>(result.body_status);
-  } else {
-    // For unknown phases, or phases where this check isn't relevant, assume it continued
-    // to avoid false positives if 'expect.has_immediate()' is not set.
-    wasm_filter_continued = !expect.has_immediate();
-  }
-
-  if (expect.has_immediate() && wasm_filter_continued) {
+  bool is_continue =
+      result.header_status == proxy_wasm::FilterHeadersStatus::Continue ||
+      result.header_status ==
+          proxy_wasm::FilterHeadersStatus::ContinueAndEndStream;
+  if (expect.has_immediate() == is_continue) {
     ADD_FAILURE() << absl::Substitute(
-        "[$0] Expected immediate reply (filter to stop/pause), but filter continued with status $1",
-        phase, actual_filter_status_value);
-  } else if (!expect.has_immediate() && !wasm_filter_continued) {
-
-    if (phase == "request_headers" || phase == "response_headers" || phase == "request_body" || phase == "response_body") {
-        ADD_FAILURE() << absl::Substitute(
-            "[$0] Expected filter to continue, but it sent an immediate reply or stopped/paused with status $1",
-            phase, actual_filter_status_value);
-    }
+        "[$0] Expected $1, status is $2", phase,
+        expect.has_immediate() ? "immediate reply (stop filters status)"
+                               : "no immediate reply (continue status)",
+        result.header_status);
+  }
+  if (expect.has_immediate() == (result.http_code == 0)) {
+    ADD_FAILURE() << absl::Substitute(
+        "[$0] Expected $1, HTTP code is $2", phase,
+        expect.has_immediate() ? "immediate reply (HTTP code > 0)"
+                               : "no immediate reply (HTTP code == 0)",
+        result.http_code);
   }
   const auto& imm = expect.immediate();
   if (imm.has_http_status() && imm.http_status() != result.http_code) {

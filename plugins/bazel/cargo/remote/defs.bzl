@@ -295,10 +295,15 @@ def aliases(
 _NORMAL_DEPENDENCIES = {
     "bazel/cargo": {
         _COMMON_CONDITION: {
+            "cookie": Label("@cu__cookie-0.16.2//:cookie"),
             "log": Label("@cu__log-0.4.25//:log"),
             "lol_html": Label("@cu__lol_html-2.0.0//:lol_html"),
             "proxy-wasm": Label("@cu__proxy-wasm-0.2.1//:proxy_wasm"),
+            "rand": Label("@cu__rand-0.8.5//:rand"),
             "regex": Label("@cu__regex-1.9.6//:regex"),
+            "serde": Label("@cu__serde-1.0.228//:serde"),
+            "serde_json": Label("@cu__serde_json-1.0.145//:serde_json"),
+            "time-core": Label("@cu__time-core-0.1.2//:time_core"),
             "url": Label("@cu__url-2.4.1//:url"),
             "uuid": Label("@cu__uuid-1.12.1//:uuid"),
         },
@@ -453,6 +458,16 @@ def crate_repositories():
 
     maybe(
         http_archive,
+        name = "cu__cookie-0.16.2",
+        sha256 = "e859cd57d0710d9e06c381b550c06e76992472a8c6d527aecd2fc673dcc231fb",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/cookie/0.16.2/download"],
+        strip_prefix = "cookie-0.16.2",
+        build_file = Label("@//bazel/cargo/remote:BUILD.cookie-0.16.2.bazel"),
+    )
+
+    maybe(
+        http_archive,
         name = "cu__cssparser-0.27.2",
         sha256 = "754b69d351cdc2d8ee09ae203db831e005560fc6030da058f86ad60c92a9cb0a",
         type = "tar.gz",
@@ -469,6 +484,16 @@ def crate_repositories():
         urls = ["https://static.crates.io/crates/cssparser-macros/0.6.1/download"],
         strip_prefix = "cssparser-macros-0.6.1",
         build_file = Label("@//bazel/cargo/remote:BUILD.cssparser-macros-0.6.1.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__deranged-0.3.11",
+        sha256 = "b42b6fa04a440b495c8b04d0e71b707c585f83cb9cb28cf8cd0d976c315e31b4",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/deranged/0.3.11/download"],
+        strip_prefix = "deranged-0.3.11",
+        build_file = Label("@//bazel/cargo/remote:BUILD.deranged-0.3.11.bazel"),
     )
 
     maybe(
@@ -583,6 +608,16 @@ def crate_repositories():
 
     maybe(
         http_archive,
+        name = "cu__itoa-1.0.15",
+        sha256 = "4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/itoa/1.0.15/download"],
+        strip_prefix = "itoa-1.0.15",
+        build_file = Label("@//bazel/cargo/remote:BUILD.itoa-1.0.15.bazel"),
+    )
+
+    maybe(
+        http_archive,
         name = "cu__lazy_static-1.5.0",
         sha256 = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe",
         type = "tar.gz",
@@ -673,6 +708,16 @@ def crate_repositories():
 
     maybe(
         http_archive,
+        name = "cu__num-conv-0.1.0",
+        sha256 = "51d515d32fb182ee37cda2ccdcb92950d6a3c2893aa280e540671c2cd0f3b1d9",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/num-conv/0.1.0/download"],
+        strip_prefix = "num-conv-0.1.0",
+        build_file = Label("@//bazel/cargo/remote:BUILD.num-conv-0.1.0.bazel"),
+    )
+
+    maybe(
+        http_archive,
         name = "cu__once_cell-1.20.2",
         sha256 = "1261fe7e33c73b354eab43b1273a57c8f967d0391e80353e51f764ac02cf6775",
         type = "tar.gz",
@@ -739,6 +784,16 @@ def crate_repositories():
         urls = ["https://static.crates.io/crates/phf_shared/0.8.0/download"],
         strip_prefix = "phf_shared-0.8.0",
         build_file = Label("@//bazel/cargo/remote:BUILD.phf_shared-0.8.0.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__powerfmt-0.2.0",
+        sha256 = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/powerfmt/0.2.0/download"],
+        strip_prefix = "powerfmt-0.2.0",
+        build_file = Label("@//bazel/cargo/remote:BUILD.powerfmt-0.2.0.bazel"),
     )
 
     maybe(
@@ -813,6 +868,16 @@ def crate_repositories():
 
     maybe(
         http_archive,
+        name = "cu__rand-0.8.5",
+        sha256 = "34af8d1a0e25924bc5b7c43c079c942339d8f0a8b57c39049bef581b46327404",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/rand/0.8.5/download"],
+        strip_prefix = "rand-0.8.5",
+        build_file = Label("@//bazel/cargo/remote:BUILD.rand-0.8.5.bazel"),
+    )
+
+    maybe(
+        http_archive,
         name = "cu__rand_chacha-0.2.2",
         sha256 = "f4c8ed856279c9737206bf725bf36935d8666ead7aa69b52be55af369d193402",
         type = "tar.gz",
@@ -829,6 +894,16 @@ def crate_repositories():
         urls = ["https://static.crates.io/crates/rand_core/0.5.1/download"],
         strip_prefix = "rand_core-0.5.1",
         build_file = Label("@//bazel/cargo/remote:BUILD.rand_core-0.5.1.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__rand_core-0.6.4",
+        sha256 = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/rand_core/0.6.4/download"],
+        strip_prefix = "rand_core-0.6.4",
+        build_file = Label("@//bazel/cargo/remote:BUILD.rand_core-0.6.4.bazel"),
     )
 
     maybe(
@@ -893,6 +968,16 @@ def crate_repositories():
 
     maybe(
         http_archive,
+        name = "cu__ryu-1.0.20",
+        sha256 = "28d3b2b1366ec20994f1fd18c3c594f05c5dd4bc44d8bb0c1c632c8d6829481f",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/ryu/1.0.20/download"],
+        strip_prefix = "ryu-1.0.20",
+        build_file = Label("@//bazel/cargo/remote:BUILD.ryu-1.0.20.bazel"),
+    )
+
+    maybe(
+        http_archive,
         name = "cu__selectors-0.22.0",
         sha256 = "df320f1889ac4ba6bc0cdc9c9af7af4bd64bb927bccdf32d81140dc1f9be12fe",
         type = "tar.gz",
@@ -909,6 +994,46 @@ def crate_repositories():
         urls = ["https://static.crates.io/crates/semver/1.0.25/download"],
         strip_prefix = "semver-1.0.25",
         build_file = Label("@//bazel/cargo/remote:BUILD.semver-1.0.25.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__serde-1.0.228",
+        sha256 = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/serde/1.0.228/download"],
+        strip_prefix = "serde-1.0.228",
+        build_file = Label("@//bazel/cargo/remote:BUILD.serde-1.0.228.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__serde_core-1.0.228",
+        sha256 = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/serde_core/1.0.228/download"],
+        strip_prefix = "serde_core-1.0.228",
+        build_file = Label("@//bazel/cargo/remote:BUILD.serde_core-1.0.228.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__serde_derive-1.0.228",
+        sha256 = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/serde_derive/1.0.228/download"],
+        strip_prefix = "serde_derive-1.0.228",
+        build_file = Label("@//bazel/cargo/remote:BUILD.serde_derive-1.0.228.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__serde_json-1.0.145",
+        sha256 = "402a6f66d8c709116cf22f558eab210f5a50187f702eb4d7e5ef38d9a7f1c79c",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/serde_json/1.0.145/download"],
+        strip_prefix = "serde_json-1.0.145",
+        build_file = Label("@//bazel/cargo/remote:BUILD.serde_json-1.0.145.bazel"),
     )
 
     maybe(
@@ -999,6 +1124,36 @@ def crate_repositories():
         urls = ["https://static.crates.io/crates/thiserror-impl/1.0.69/download"],
         strip_prefix = "thiserror-impl-1.0.69",
         build_file = Label("@//bazel/cargo/remote:BUILD.thiserror-impl-1.0.69.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__time-0.3.37",
+        sha256 = "35e7868883861bd0e56d9ac6efcaaca0d6d5d82a2a7ec8209ff492c07cf37b21",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/time/0.3.37/download"],
+        strip_prefix = "time-0.3.37",
+        build_file = Label("@//bazel/cargo/remote:BUILD.time-0.3.37.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__time-core-0.1.2",
+        sha256 = "ef927ca75afb808a4d64dd374f00a2adf8d0fcff8e7b184af886c3c87ec4a3f3",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/time-core/0.1.2/download"],
+        strip_prefix = "time-core-0.1.2",
+        build_file = Label("@//bazel/cargo/remote:BUILD.time-core-0.1.2.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__time-macros-0.2.19",
+        sha256 = "2834e6017e3e5e4b9834939793b282bc03b37a3336245fa820e35e233e2a85de",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/time-macros/0.2.19/download"],
+        strip_prefix = "time-macros-0.2.19",
+        build_file = Label("@//bazel/cargo/remote:BUILD.time-macros-0.2.19.bazel"),
     )
 
     maybe(
@@ -1142,10 +1297,15 @@ def crate_repositories():
     )
 
     return [
+        struct(repo = "cu__cookie-0.16.2", is_dev_dep = False),
         struct(repo = "cu__log-0.4.25", is_dev_dep = False),
         struct(repo = "cu__lol_html-2.0.0", is_dev_dep = False),
         struct(repo = "cu__proxy-wasm-0.2.1", is_dev_dep = False),
+        struct(repo = "cu__rand-0.8.5", is_dev_dep = False),
         struct(repo = "cu__regex-1.9.6", is_dev_dep = False),
+        struct(repo = "cu__serde-1.0.228", is_dev_dep = False),
+        struct(repo = "cu__serde_json-1.0.145", is_dev_dep = False),
+        struct(repo = "cu__time-core-0.1.2", is_dev_dep = False),
         struct(repo = "cu__url-2.4.1", is_dev_dep = False),
         struct(repo = "cu__uuid-1.12.1", is_dev_dep = False),
     ]
