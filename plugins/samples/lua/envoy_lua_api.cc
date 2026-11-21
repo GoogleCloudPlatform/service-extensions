@@ -755,10 +755,6 @@ absl::StatusOr<Buffer> Handle::GetBody() {
                             : WasmBufferType::HttpResponseBody);
 }
 
-absl::StatusOr<BodyIterator> Handle::GetBodyChunks() {
-  return absl::UnimplementedError("unimplemented");
-}
-
 absl::StatusOr<Header> Handle::GetTrailers() {
   StreamStateInterface* state = &stream_state_;
   return Header(is_request_ ? WasmHeaderMapType::RequestTrailers
