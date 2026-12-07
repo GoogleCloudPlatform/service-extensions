@@ -92,8 +92,9 @@ func checkHmacSignature(data string, token string) bool {
 	mac := hmac.New(sha256.New, []byte(secretKey))
 	mac.Write([]byte(data))
 	expectedMAC := mac.Sum(nil)
-	proxywasm.LogInfof("expectedMAC: %v, path: %v", hex.EncodeToString(expectedMAC), data)
-	return hex.EncodeToString(expectedMAC) == token
+	expectedHex := hex.EncodeToString(expectedMAC)
+	proxywasm.LogInfof("expectedMAC: %v, path: %v", expectedHex, data)
+	return hmac.Equal([]byte(expectedHex), []byte(token))
 }
 
 // [END serviceextensions_plugin_hmac_authtoken]
