@@ -340,11 +340,6 @@ class PublicKey {
   PublicKey() = default;
 };
 
-class BodyIterator {
- public:
-  BodyIterator() = default;
-};
-
 enum class StrictMode { kLax, kStrict };
 
 enum class CallMode { kSynchronous, kAsynchronous };
@@ -369,7 +364,6 @@ class Handle {
 
   absl::StatusOr<Header> GetHeaders();
   absl::StatusOr<Buffer> GetBody();
-  absl::StatusOr<BodyIterator> GetBodyChunks();
   absl::StatusOr<Header> GetTrailers();
   absl::StatusOr<HttpCallResult> HttpCall(
       std::string_view cluster,

@@ -402,7 +402,6 @@ absl::Status RegisterEnvoyApi(LuaState& state) {
           [](const absl::Status& s) { return std::string(s.message()); })
       .endClass();
 
-  RegisterStatusOr<BodyIterator>(state, "StatusOr_BodyIterator");
   RegisterStatusOr<bool>(state, "StatusOr_bool");
   RegisterStatusOr<Buffer>(state, "StatusOr_Buffer");
   RegisterStatusOr<Connection>(state, "StatusOr_Connection");
