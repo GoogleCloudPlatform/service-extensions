@@ -53,3 +53,45 @@ test {
     }
   }
 }
+test {
+  name: "WithEmptyUserKeepTheSame"
+  request_headers {
+    input {
+      header { key: ":path" value: "/v1/file.png?user=" }
+    }
+    result {
+      has_header { key: ":path" value: "/v1/file.png?user=" }
+    }
+  }
+}
+test {
+  name: "WithoutPathHeaderKeepTheSame"
+  request_headers {
+    input {}
+    result {
+      no_header { key: ":path" }
+    }
+  }
+}
+test {
+  name: "WithMalformedQueryKeepTheSame"
+  request_headers {
+    input {
+      header { key: ":path" value: "/v1/file.png?%ZZ" }
+    }
+    result {
+      has_header { key: ":path" value: "/v1/file.png?%ZZ" }
+    }
+  }
+}
+test {
+  name: "WithLongUserHashBelowThresholdRedirectsToV2File"
+  request_headers {
+    input {
+      header { key: ":path" value: "/v1/file.png?user=long_user_identifier_for_ab_testing_06" }
+    }
+    result {
+      has_header { key: ":path" value: "/v2/file.png?user=long_user_identifier_for_ab_testing_06" }
+    }
+  }
+}
