@@ -16,19 +16,33 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
-	"github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
+	"github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm"
+	"github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm/types"
 )
 
-func main() {
+const (
+	// Tolerance applied to "exp" and "nbf" checks so that tokens generated on
+	// a machine with a slightly different clock are still accepted.
+	clockSkewSeconds = 60
+
+	defaultExpirationMinutes = 60
+	// Upper bound for token lifetimes (one year).
+	maxExpirationMinutes = 365 * 24 * 60
+)
+
+func main() {}
+func init() {
 	proxywasm.SetVMContext(&vmContext{})
 }
 
@@ -40,36 +54,32 @@ func (*vmContext) NewPluginContext(contextID uint32) types.PluginContext {
 	return &pluginContext{}
 }
 
-type pluginContext struct {
-	types.DefaultPluginContext
-	secretKey         string
-	defaultExpiration int
-	kvStore           map[string]*UserEntitlements
-}
-
-// UserEntitlements represents user permissions and roles from KV store
-type UserEntitlements struct {
+// entitlements holds the public claims added to a user's tokens.
+type entitlements struct {
 	Plan        string   `json:"plan"`
 	Permissions []string `json:"permissions"`
-	Roles       []string `json:"roles,omitempty"`
+	Roles       []string `json:"roles"`
 }
 
-// Config represents the plugin configuration
-type Config struct {
-	SecretKey                string                       `json:"secret_key"`
-	DefaultExpirationMinutes int                          `json:"default_expiration_minutes"`
-	Data                     map[string]*UserEntitlements `json:"data"`
+// config is the plugin configuration, supplied as JSON (see config.data).
+type config struct {
+	// HMAC-SHA256 signing key.
+	SecretKey string `json:"secret_key"`
+	// Token lifetime used when the request does not override it.
+	DefaultExpirationMinutes int `json:"default_expiration_minutes"`
+	// Entitlements keyed by user ID.
+	Data map[string]entitlements `json:"data"`
 }
 
-// JWTHeader represents the JWT header structure
-type JWTHeader struct {
+// jwtHeader is the JOSE header of the generated tokens.
+type jwtHeader struct {
 	Alg string `json:"alg"`
 	Typ string `json:"typ"`
 }
 
-// JWTPayload represents the JWT payload with registered and public claims
-type JWTPayload struct {
-	Sub         string   `json:"sub"`
+// jwtClaims is the JWT payload with registered and public claims.
+type jwtClaims struct {
+	Sub         string   `json:"sub,omitempty"`
 	Exp         int64    `json:"exp"`
 	Nbf         int64    `json:"nbf"`
 	Iat         int64    `json:"iat"`
@@ -78,355 +88,271 @@ type JWTPayload struct {
 	Roles       []string `json:"roles,omitempty"`
 }
 
-// TokenResponse represents the token generation response
-type TokenResponse struct {
+// tokenResponse is the response body of the token generation endpoint.
+type tokenResponse struct {
 	Token     string `json:"token"`
 	ExpiresIn int    `json:"expires_in"`
 	TokenType string `json:"token_type"`
 }
 
-// VerifyResponse represents the token verification response
-type VerifyResponse struct {
+// verifyResponse is the response body of the token verification endpoint.
+type verifyResponse struct {
 	Valid   bool   `json:"valid"`
 	Message string `json:"message"`
 }
 
-func (ctx *pluginContext) OnPluginStart(pluginConfigurationSize int) types.OnPluginStartStatus {
-	// Load plugin configuration
-	configData, err := proxywasm.GetPluginConfiguration()
+type pluginContext struct {
+	types.DefaultPluginContext
+	config config
+}
+
+func isValidExpiration(minutes int) bool {
+	return minutes > 0 && minutes <= maxExpirationMinutes
+}
+
+func (ctx *pluginContext) OnPluginStart(int) types.OnPluginStartStatus {
+	data, err := proxywasm.GetPluginConfiguration()
 	if err != nil {
-		proxywasm.LogErrorf("failed to get plugin configuration: %v", err)
+		proxywasm.LogErrorf("Error reading the configuration: %v", err)
 		return types.OnPluginStartStatusFailed
 	}
 
-	var config Config
-	if err := json.Unmarshal(configData, &config); err != nil {
-		proxywasm.LogErrorf("failed to parse configuration: %v", err)
+	// Typed decoding rejects fields of the wrong type; unknown fields are
+	// rejected too so that typos in the configuration are reported.
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&ctx.config); err != nil {
+		proxywasm.LogErrorf("Configuration parse error: %v", err)
 		return types.OnPluginStartStatusFailed
 	}
 
-	// Set default values
-	ctx.secretKey = config.SecretKey
-	if ctx.secretKey == "" {
-		proxywasm.LogWarn("no secret_key configured, using default (INSECURE)")
-		ctx.secretKey = "default_secret_key_change_me"
+	if ctx.config.SecretKey == "" {
+		proxywasm.LogWarn("No secret_key configured, using default (INSECURE)")
+		ctx.config.SecretKey = "default_secret_key_change_me"
 	}
 
-	ctx.defaultExpiration = config.DefaultExpirationMinutes
-	if ctx.defaultExpiration == 0 {
-		ctx.defaultExpiration = 60
+	if ctx.config.DefaultExpirationMinutes == 0 {
+		ctx.config.DefaultExpirationMinutes = defaultExpirationMinutes
+	} else if !isValidExpiration(ctx.config.DefaultExpirationMinutes) {
+		proxywasm.LogErrorf("default_expiration_minutes must be between 1 and %d", maxExpirationMinutes)
+		return types.OnPluginStartStatusFailed
 	}
 
-	// Load KV store data
-	ctx.kvStore = config.Data
-	if ctx.kvStore == nil {
-		ctx.kvStore = make(map[string]*UserEntitlements)
-	}
-
-	proxywasm.LogInfof("JWT Plugin configured successfully with %d KV store entries", len(ctx.kvStore))
+	proxywasm.LogInfof("Loaded %d entries into entitlements", len(ctx.config.Data))
 	return types.OnPluginStartStatusOK
 }
 
-func (ctx *pluginContext) NewHttpContext(contextID uint32) types.HttpContext {
-	return &httpContext{
-		contextID: contextID,
-		plugin:    ctx,
-	}
+func (ctx *pluginContext) NewHttpContext(uint32) types.HttpContext {
+	return &httpContext{config: &ctx.config}
 }
 
 type httpContext struct {
 	types.DefaultHttpContext
-	contextID uint32
-	plugin    *pluginContext
+	config *config
 }
 
 func (ctx *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) types.Action {
-	path, err := proxywasm.GetHttpRequestHeader(":path")
-	if err != nil {
-		proxywasm.LogErrorf("failed to get :path header: %v", err)
-		return types.ActionContinue
+	// Fail closed: every request must carry :path and :method. A missing header
+	// reads as "".
+	path, _ := proxywasm.GetHttpRequestHeader(":path")
+	method, _ := proxywasm.GetHttpRequestHeader(":method")
+	if path == "" || method == "" {
+		sendTextResponse(400, "Missing :path or :method header")
+		return types.ActionPause
 	}
 
-	method, err := proxywasm.GetHttpRequestHeader(":method")
-	if err != nil {
-		proxywasm.LogErrorf("failed to get :method header: %v", err)
-		return types.ActionContinue
-	}
-
-	// Handle token generation endpoint
-	if path == "/generate-token" && method == "POST" {
+	switch {
+	case path == "/generate-token" && method == "POST":
 		return ctx.handleGenerateToken()
-	}
-
-	// Handle token verification endpoint
-	if path == "/verify-token" && method == "GET" {
+	case path == "/verify-token" && method == "GET":
 		return ctx.handleVerifyToken()
+	default:
+		return ctx.handleProtectedRequest()
 	}
-
-	// For other requests, validate token if present
-	return ctx.handleProtectedEndpoint()
 }
 
 func (ctx *httpContext) handleGenerateToken() types.Action {
-	// Get user_id from header
 	userID, err := proxywasm.GetHttpRequestHeader("x-user-id")
 	if err != nil || userID == "" {
-		ctx.sendJSONResponse(400, map[string]string{
-			"error": "Missing x-user-id header",
-		})
+		sendTextResponse(400, "Missing x-user-id header")
+		return types.ActionPause
+	}
+	if !utf8.ValidString(userID) {
+		sendTextResponse(400, "Invalid x-user-id header")
 		return types.ActionPause
 	}
 
-	// Get optional expiration override
-	expirationMinutes := ctx.plugin.defaultExpiration
-	if expHeader, err := proxywasm.GetHttpRequestHeader("x-expiration-minutes"); err == nil && expHeader != "" {
-		var exp int
-		if _, err := fmt.Sscanf(expHeader, "%d", &exp); err == nil {
-			expirationMinutes = exp
+	// Optional expiration override; invalid values fall back to the default.
+	expiration := ctx.config.DefaultExpirationMinutes
+	if header, err := proxywasm.GetHttpRequestHeader("x-expiration-minutes"); err == nil {
+		if minutes, err := strconv.Atoi(header); err == nil && isValidExpiration(minutes) {
+			expiration = minutes
 		}
 	}
 
-	// Generate JWT
-	token, err := ctx.generateJWT(userID, expirationMinutes)
+	token, err := ctx.generateJWT(userID, expiration)
 	if err != nil {
-		proxywasm.LogErrorf("failed to generate JWT: %v", err)
-		ctx.sendJSONResponse(500, map[string]string{
-			"error": "Failed to generate token",
-		})
+		proxywasm.LogErrorf("Failed to generate JWT: %v", err)
+		sendTextResponse(500, "Failed to generate token")
 		return types.ActionPause
 	}
 
-	// Send response
-	response := TokenResponse{
+	sendJSONResponse(200, tokenResponse{
 		Token:     token,
-		ExpiresIn: expirationMinutes * 60,
+		ExpiresIn: expiration * 60,
 		TokenType: "Bearer",
-	}
-
-	ctx.sendJSONResponse(200, response)
-	return types.ActionPause
-}
-
-func (ctx *httpContext) handleVerifyToken() types.Action {
-	// Get Authorization header
-	authHeader, err := proxywasm.GetHttpRequestHeader("authorization")
-	if err != nil || authHeader == "" {
-		ctx.sendJSONResponse(401, VerifyResponse{
-			Valid:   false,
-			Message: "Missing Authorization header",
-		})
-		return types.ActionPause
-	}
-
-	// Extract Bearer token
-	if !strings.HasPrefix(authHeader, "Bearer ") {
-		ctx.sendJSONResponse(401, VerifyResponse{
-			Valid:   false,
-			Message: "Invalid Authorization format",
-		})
-		return types.ActionPause
-	}
-
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-
-	// Verify token
-	if err := ctx.verifyJWT(token); err != nil {
-		ctx.sendJSONResponse(401, VerifyResponse{
-			Valid:   false,
-			Message: err.Error(),
-		})
-		return types.ActionPause
-	}
-
-	ctx.sendJSONResponse(200, VerifyResponse{
-		Valid:   true,
-		Message: "Token is valid",
 	})
 	return types.ActionPause
 }
 
-func (ctx *httpContext) handleProtectedEndpoint() types.Action {
-	// Get Authorization header
-	authHeader, err := proxywasm.GetHttpRequestHeader("authorization")
-	if err != nil || authHeader == "" {
-		// No token present, allow request to continue
-		return types.ActionContinue
-	}
-
-	// Check if it's a Bearer token
-	if !strings.HasPrefix(authHeader, "Bearer ") {
-		return types.ActionContinue
-	}
-
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-
-	// Verify token
-	if err := ctx.verifyJWT(token); err != nil {
-		ctx.sendTextResponse(401, fmt.Sprintf("Unauthorized: %s", err.Error()))
+func (ctx *httpContext) handleVerifyToken() types.Action {
+	authorization, err := proxywasm.GetHttpRequestHeader("authorization")
+	if err != nil || authorization == "" {
+		sendTextResponse(401, "Missing Authorization header")
 		return types.ActionPause
 	}
 
-	// Extract payload and add headers for downstream services
-	parts := strings.Split(token, ".")
-	if len(parts) == 3 {
-		if payload, err := ctx.decodePayload(parts[1]); err == nil {
-			if payload.Sub != "" {
-				proxywasm.AddHttpRequestHeader("x-jwt-user", payload.Sub)
-			}
-			if payload.Plan != "" {
-				proxywasm.AddHttpRequestHeader("x-jwt-plan", payload.Plan)
-			}
-		}
+	token, found := strings.CutPrefix(authorization, "Bearer ")
+	if !found {
+		sendTextResponse(401, "Invalid Authorization format")
+		return types.ActionPause
 	}
 
+	if _, err := ctx.verifyJWT(token); err != nil {
+		sendJSONResponse(401, verifyResponse{Valid: false, Message: err.Error()})
+		return types.ActionPause
+	}
+	sendJSONResponse(200, verifyResponse{Valid: true, Message: "Token is valid"})
+	return types.ActionPause
+}
+
+// handleProtectedRequest validates the Bearer token of any other request, if
+// present, and forwards the user claims to the backend.
+func (ctx *httpContext) handleProtectedRequest() types.Action {
+	authorization, err := proxywasm.GetHttpRequestHeader("authorization")
+	if err != nil {
+		return types.ActionContinue
+	}
+	token, found := strings.CutPrefix(authorization, "Bearer ")
+	if !found {
+		return types.ActionContinue
+	}
+
+	claims, err := ctx.verifyJWT(token)
+	if err != nil {
+		sendTextResponse(401, "Unauthorized: "+err.Error())
+		return types.ActionPause
+	}
+
+	if claims.Sub != "" {
+		if err := proxywasm.AddHttpRequestHeader("x-jwt-user", claims.Sub); err != nil {
+			proxywasm.LogErrorf("Failed to add x-jwt-user header: %v", err)
+		}
+	}
+	if claims.Plan != "" {
+		if err := proxywasm.AddHttpRequestHeader("x-jwt-plan", claims.Plan); err != nil {
+			proxywasm.LogErrorf("Failed to add x-jwt-plan header: %v", err)
+		}
+	}
 	return types.ActionContinue
 }
 
 func (ctx *httpContext) generateJWT(userID string, expirationMinutes int) (string, error) {
 	now := time.Now().Unix()
-	exp := now + int64(expirationMinutes*60)
 
-	// Create JWT header
-	header := JWTHeader{
-		Alg: "HS256",
-		Typ: "JWT",
+	// Registered claims.
+	claims := jwtClaims{
+		Sub: userID,
+		Exp: now + int64(expirationMinutes)*60,
+		Nbf: now,
+		Iat: now,
 	}
 
-	// Get user entitlements from KV store
-	entitlements := ctx.getUserEntitlements(userID)
-
-	// Create JWT payload with registered and public claims
-	payload := JWTPayload{
-		Sub:         userID,
-		Exp:         exp,
-		Nbf:         now,
-		Iat:         now,
-		Plan:        entitlements.Plan,
-		Permissions: entitlements.Permissions,
-		Roles:       entitlements.Roles,
+	// Public claims from the user's entitlements; unknown users get the free
+	// tier.
+	if userEntitlements, found := ctx.config.Data[userID]; found {
+		claims.Plan = userEntitlements.Plan
+		claims.Permissions = userEntitlements.Permissions
+		claims.Roles = userEntitlements.Roles
+	} else {
+		claims.Plan = "free"
 	}
 
-	// Encode header
-	headerJSON, err := json.Marshal(header)
+	headerJSON, err := json.Marshal(jwtHeader{Alg: "HS256", Typ: "JWT"})
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal header: %w", err)
+		return "", err
 	}
-	headerEncoded := base64URLEncode(headerJSON)
-
-	// Encode payload
-	payloadJSON, err := json.Marshal(payload)
+	claimsJSON, err := json.Marshal(claims)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal payload: %w", err)
+		return "", err
 	}
-	payloadEncoded := base64URLEncode(payloadJSON)
 
-	signingInput := strings.Join([]string{headerEncoded, payloadEncoded}, ".")
-	signature := ctx.hmacSHA256(ctx.plugin.secretKey, signingInput)
-	signatureEncoded := base64URLEncode(signature)
-
-	// Assemble final JWT
-	return strings.Join([]string{signingInput, signatureEncoded}, "."), nil
+	// Sign "<header>.<payload>" and append the signature.
+	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
+		base64.RawURLEncoding.EncodeToString(claimsJSON)
+	signature := hmacSHA256(ctx.config.SecretKey, signingInput)
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature), nil
 }
 
-func (ctx *httpContext) verifyJWT(token string) error {
-	// Split token into parts
+// verifyJWT checks the signature and time claims of the token and returns its
+// claims. The error message is safe to return to the client.
+func (ctx *httpContext) verifyJWT(token string) (*jwtClaims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return fmt.Errorf("invalid token format")
+		return nil, errors.New("Invalid token format")
 	}
 
-	// Verify signature
-	signingInput := strings.Join([]string{parts[0], parts[1]}, ".")
-	expectedSignature := ctx.hmacSHA256(ctx.plugin.secretKey, signingInput)
-	expectedSignatureEncoded := base64URLEncode(expectedSignature)
-
-	if parts[2] != expectedSignatureEncoded {
-		return fmt.Errorf("invalid signature")
+	signingInput := parts[0] + "." + parts[1]
+	expectedSignature := base64.RawURLEncoding.EncodeToString(
+		hmacSHA256(ctx.config.SecretKey, signingInput))
+	if !hmac.Equal([]byte(parts[2]), []byte(expectedSignature)) {
+		return nil, errors.New("Invalid signature")
 	}
 
-	// Decode and verify payload
-	payload, err := ctx.decodePayload(parts[1])
+	// Claims this plugin does not issue are ignored.
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return fmt.Errorf("token verification failed: %w", err)
+		return nil, errors.New("Invalid token encoding")
+	}
+	var claims jwtClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, errors.New("Invalid token payload")
 	}
 
-	const clockSkewBuffer = int64(60)
 	now := time.Now().Unix()
-
-	// Verify expiration (allow 1-minute buffer)
-	if payload.Exp+clockSkewBuffer < now {
-		return fmt.Errorf("token expired")
+	if claims.Exp < now-clockSkewSeconds {
+		return nil, errors.New("Token expired")
 	}
-
-	// Verify not-before (allow 1-minute buffer)
-	if payload.Nbf > now+clockSkewBuffer {
-		return fmt.Errorf("token not yet valid")
+	if claims.Nbf > now+clockSkewSeconds {
+		return nil, errors.New("Token not yet valid")
 	}
-
-	return nil
+	return &claims, nil
 }
 
-func (ctx *httpContext) decodePayload(encodedPayload string) (*JWTPayload, error) {
-	payloadJSON, err := base64URLDecode(encodedPayload)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode payload: %w", err)
-	}
-
-	var payload JWTPayload
-	if err := json.Unmarshal(payloadJSON, &payload); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
-	}
-
-	return &payload, nil
+func hmacSHA256(key, data string) []byte {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(data))
+	return mac.Sum(nil)
 }
 
-func (ctx *httpContext) getUserEntitlements(userID string) *UserEntitlements {
-	if entitlements, ok := ctx.plugin.kvStore[userID]; ok {
-		return entitlements
-	}
-
-	// Return default/free tier if user not found
-	return &UserEntitlements{
-		Plan:        "free",
-		Permissions: []string{},
-	}
-}
-
-func (ctx *httpContext) hmacSHA256(key, data string) []byte {
-	h := hmac.New(sha256.New, []byte(key))
-	h.Write([]byte(data))
-	return h.Sum(nil)
-}
-
-func (ctx *httpContext) sendJSONResponse(statusCode uint32, data interface{}) {
+func sendJSONResponse(statusCode uint32, data any) {
 	body, err := json.Marshal(data)
 	if err != nil {
-		proxywasm.LogErrorf("failed to marshal response: %v", err)
-		body = []byte(`{"error":"internal server error"}`)
-		statusCode = 500
+		proxywasm.LogErrorf("Failed to marshal response: %v", err)
+		sendTextResponse(500, "Internal server error")
+		return
 	}
-
 	if err := proxywasm.SendHttpResponse(statusCode, [][2]string{
 		{"content-type", "application/json"},
 	}, body, -1); err != nil {
-		proxywasm.LogErrorf("failed to send response: %v", err)
+		proxywasm.LogErrorf("Failed to send response: %v", err)
 	}
 }
 
-func (ctx *httpContext) sendTextResponse(statusCode uint32, message string) {
-	if err := proxywasm.SendHttpResponse(statusCode, [][2]string{
-		{"content-type", "text/plain"},
-	}, []byte(message), -1); err != nil {
-		proxywasm.LogErrorf("failed to send response: %v", err)
+func sendTextResponse(statusCode uint32, message string) {
+	if err := proxywasm.SendHttpResponse(statusCode, nil, []byte(message), -1); err != nil {
+		proxywasm.LogErrorf("Failed to send response: %v", err)
 	}
-}
-
-func base64URLEncode(data []byte) string {
-	return base64.RawURLEncoding.EncodeToString(data)
-}
-
-func base64URLDecode(data string) ([]byte, error) {
-	return base64.RawURLEncoding.DecodeString(data)
 }
 
 // [END serviceextensions_plugin_drafting_jwt_token]
