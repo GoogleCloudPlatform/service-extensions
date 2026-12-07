@@ -13,478 +13,434 @@
 // limitations under the License.
 
 // [START serviceextensions_plugin_mcp_translation]
-use proxy_wasm::traits::{Context, HttpContext, RootContext};
-use proxy_wasm::types::{Action, ContextType, LogLevel};
+use log::{debug, warn};
+use proxy_wasm::traits::*;
+use proxy_wasm::types::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
-use chrono::Utc;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
-// --- Configuration ---
-const CONTEXT_HEADER_CONVERSATION_ID: &str = "x-conversation-id";
-const CONTEXT_HEADER_USER_ID: &str = "x-user-id";
-const CONTEXT_HEADER_TRACE_ID: &str = "x-trace-id";
-const CONTENT_TYPE_JSON: &str = "application/json";
-const HEADER_CONTENT_TYPE: &str = "content-type";
-
-// --- MCP Structures ---
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct MCPContext {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    conversation_id: Option<String>,
-    message_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user_id: Option<String>,
-    timestamp: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trace_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(untagged)]
-enum MCPParams {
-    WithOriginalParams {
-        context: MCPContext,
-        #[serde(flatten)]
-        original_params: Value,
-    },
-    ContextOnly {
-        context: MCPContext,
-    },
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct MCPRequest {
-    jsonrpc: String,
-    id: String,
-    method: String,
-    params: MCPParams,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct MCPError {
-    code: i64,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<Value>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct MCPResponse {
-    jsonrpc: String,
-    id: Value, // Can be string or number in response
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<MCPError>,
-}
-
-// Client-facing error structure when MCP tool returns an error
-#[derive(Serialize, Deserialize, Debug)]
-struct ClientFacingErrorDetail {
-    code: String,
-    message: String,
-    details: Option<MCPError>, // Include the original MCP error
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct ClientFacingError {
-    error: ClientFacingErrorDetail,
-}
-
-// Client-facing error structure for filter-internal errors (parsing, etc.)
-#[derive(Serialize, Deserialize, Debug)]
-struct FilterInternalErrorDetail {
-    code: String, // e.g., MCP_PARSE_ERROR, MCP_TRANSFORM_ERROR_400
-    message: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-struct FilterInternalError {
-    error: FilterInternalErrorDetail,
-}
+// MCP revision used for the requests sent to the MCP server:
+// https://modelcontextprotocol.io/specification/2026-07-28
+const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+// Agents call a tool with `POST /tools/{tool_name}` and send the tool
+// arguments as a JSON object body.
+const TOOLS_PATH_PREFIX: &str = "/tools/";
+// Path of the MCP endpoint (Streamable HTTP transport) on the backend.
+const MCP_ENDPOINT_PATH: &str = "/mcp";
+// Identifies this plugin as the MCP client on every request.
+const CLIENT_NAME: &str = "service-extensions-mcp-translation";
+const CLIENT_VERSION: &str = "1.0.0";
+// W3C trace context headers, copied into `_meta` under the same names.
+const TRACE_CONTEXT_HEADERS: [&str; 3] = ["traceparent", "tracestate", "baggage"];
+// Agent context headers, moved into `_meta` under custom keys. Replace the
+// `com.example` prefix with the reverse DNS name of your organization.
+const AGENT_CONTEXT_HEADERS: [(&str, &str); 2] = [
+    ("x-conversation-id", "com.example/conversationId"),
+    ("x-user-id", "com.example/userId"),
+];
 
 proxy_wasm::main! {{
     proxy_wasm::set_log_level(LogLevel::Trace);
-    proxy_wasm::set_root_context(|_| -> Box<dyn RootContext> {
-        Box::new(MyRootContext {})
+    proxy_wasm::set_http_context(|_, _| -> Box<dyn HttpContext> {
+        Box::new(MyHttpContext::default())
     });
 }}
 
-// --- Root Context ---
-struct MyRootContext {}
+// JSON-RPC request for the MCP `tools/call` method.
+#[derive(Serialize)]
+struct CallToolRequest<'a> {
+    jsonrpc: &'static str,
+    id: String,
+    method: &'static str,
+    params: CallToolParams<'a>,
+}
 
-impl Context for MyRootContext {}
-impl RootContext for MyRootContext {
-    fn get_type(&self) -> Option<ContextType> {
-        Some(ContextType::HttpContext)
-    }
+#[derive(Serialize)]
+struct CallToolParams<'a> {
+    name: &'a str,
+    arguments: Map<String, Value>,
+    #[serde(rename = "_meta")]
+    meta: Map<String, Value>,
+}
 
-    fn create_http_context(&self, context_id: u32) -> Option<Box<dyn HttpContext>> {
-        Some(Box::new(MyHttpContext {
-            context_id,
-            extracted_context: HashMap::new(),
-            transform_request: false,
-            transform_response: false,
-        }))
+// JSON-RPC message from the MCP server: the response to the request, or a
+// notification (it has a `method`) sent before the response on an SSE stream.
+#[derive(Deserialize)]
+struct JsonRpcMessage {
+    jsonrpc: String,
+    method: Option<Value>,
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+// Error returned to the agent.
+#[derive(Serialize)]
+struct ErrorBody {
+    error: ErrorDetail,
+}
+
+#[derive(Serialize)]
+struct ErrorDetail {
+    code: &'static str,
+    message: String,
+    // JSON-RPC error or `input_required` result from the MCP server, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
+}
+
+impl ErrorBody {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        ErrorBody {
+            error: ErrorDetail {
+                code,
+                message: message.into(),
+                details: None,
+            },
+        }
     }
 }
 
-// --- HTTP Context ---
+#[derive(Clone, Copy)]
+enum ResponseFormat {
+    Json,
+    EventStream,
+}
+
+#[derive(Default)]
 struct MyHttpContext {
-    context_id: u32,
-    extracted_context: HashMap<String, String>,
-    transform_request: bool,
-    transform_response: bool,
+    // Tool called by the agent. Set only while the request is translated.
+    tool_name: Option<String>,
+    // `_meta` of the MCP request, collected from the request headers.
+    request_meta: Map<String, Value>,
+    // Format of the MCP server response. Set only if it is translated back.
+    response_format: Option<ResponseFormat>,
 }
 
-impl Context for MyHttpContext {
-}
+impl Context for MyHttpContext {}
 
-// HttpContext trait implementation
 impl HttpContext for MyHttpContext {
-
-    // --- Request Path ---
-
-    fn on_http_request_headers(&mut self, _num_headers: usize, _eos: bool) -> Action {
-        self.log(LogLevel::Trace, "on_http_request_headers called");
-        self.transform_request = false;
-        self.extracted_context.clear();
-        let mut headers_to_remove: Vec<String> = Vec::new();
-
-        if let Some(content_type) = self.get_http_request_header(HEADER_CONTENT_TYPE) {
-            if content_type.to_lowercase().starts_with(CONTENT_TYPE_JSON) {
-                self.log(LogLevel::Debug, "Request Content-Type is JSON. Preparing for transformation.");
-                self.transform_request = true;
-
-                for (name, value) in self.get_http_request_headers() {
-                    let lower_name = name.to_lowercase();
-                    if lower_name == CONTEXT_HEADER_CONVERSATION_ID ||
-                        lower_name == CONTEXT_HEADER_USER_ID ||
-                        lower_name == CONTEXT_HEADER_TRACE_ID {
-                        self.log(LogLevel::Trace, &format!("Extracting context header: {} = {}", &name, &value));
-                        self.extracted_context.insert(lower_name.clone(), value);
-                        headers_to_remove.push(name);
-                    }
-                }
-
-                for name in headers_to_remove {
-                    self.log(LogLevel::Trace, &format!("Removing request header: {}", &name));
-                    self.set_http_request_header(&name, None);
-                }
-            } else {
-                self.log(LogLevel::Debug, &format!("Skipping non-JSON request (Content-Type: {})", content_type));
-            }
-        } else {
-            self.log(LogLevel::Debug, "Skipping request transformation (no Content-Type header).");
+    fn on_http_request_headers(&mut self, _: usize, end_of_stream: bool) -> Action {
+        // Only agent tool calls are translated. Other traffic, such as MCP
+        // clients that call the MCP endpoint directly, passes through.
+        let path = self.get_http_request_header(":path").unwrap_or_default();
+        let is_post = self.get_http_request_header(":method").as_deref() == Some("POST");
+        let tool_path = match path.strip_prefix(TOOLS_PATH_PREFIX) {
+            Some(tool_path) if is_post => tool_path,
+            _ => return Action::Continue,
+        };
+        let tool_name = tool_path.split('?').next().unwrap_or_default();
+        if !is_valid_tool_name(tool_name) {
+            return self.send_error(
+                400,
+                ErrorBody::new(
+                    "MCP_INVALID_TOOL_NAME",
+                    "Tool name must be 1 to 128 characters from A-Z, a-z, 0-9, '_', '-' and '.'",
+                ),
+            );
+        }
+        let content_type = self.get_http_request_header("content-type");
+        if !has_media_type(content_type.as_deref(), "application/json") {
+            return self.send_error(
+                415,
+                ErrorBody::new(
+                    "MCP_UNSUPPORTED_MEDIA_TYPE",
+                    "Tool arguments must be sent as application/json",
+                ),
+            );
+        }
+        if end_of_stream {
+            return self.send_error(400, empty_body_error());
         }
 
+        // Every MCP request carries the protocol version and the client
+        // capabilities, because the protocol keeps no session state.
+        let mut meta = Map::new();
+        meta.insert(
+            "io.modelcontextprotocol/protocolVersion".to_string(),
+            Value::from(MCP_PROTOCOL_VERSION),
+        );
+        // This plugin cannot answer elicitation, sampling or roots requests.
+        meta.insert(
+            "io.modelcontextprotocol/clientCapabilities".to_string(),
+            Value::Object(Map::new()),
+        );
+        let mut client_info = Map::new();
+        client_info.insert("name".to_string(), Value::from(CLIENT_NAME));
+        client_info.insert("version".to_string(), Value::from(CLIENT_VERSION));
+        meta.insert(
+            "io.modelcontextprotocol/clientInfo".to_string(),
+            Value::Object(client_info),
+        );
+        for header in TRACE_CONTEXT_HEADERS {
+            if let Some(value) = self.get_http_request_header(header) {
+                meta.insert(header.to_string(), Value::from(value));
+            }
+        }
+        for (header, meta_key) in AGENT_CONTEXT_HEADERS {
+            if let Some(value) = self.get_http_request_header(header) {
+                meta.insert(meta_key.to_string(), Value::from(value));
+                self.set_http_request_header(header, None);
+            }
+        }
+
+        // Streamable HTTP mirrors the JSON-RPC method and tool name into
+        // headers, so that intermediaries can route without parsing the body.
+        // Headers can only be changed in this callback, which is why the tool
+        // name comes from the path and not from the body.
+        self.set_http_request_header(":path", Some(MCP_ENDPOINT_PATH));
+        self.set_http_request_header("accept", Some("application/json, text/event-stream"));
+        self.set_http_request_header("mcp-protocol-version", Some(MCP_PROTOCOL_VERSION));
+        self.set_http_request_header("mcp-method", Some("tools/call"));
+        self.set_http_request_header("mcp-name", Some(tool_name));
+        // The body is replaced with a JSON-RPC request, so its original type
+        // and length no longer apply.
+        self.set_http_request_header("content-type", Some("application/json"));
+        self.set_http_request_header("content-length", None);
+        // The response is parsed, so it must not be compressed.
+        self.set_http_request_header("accept-encoding", Some("identity"));
+
+        self.tool_name = Some(tool_name.to_string());
+        self.request_meta = meta;
         Action::Continue
     }
 
-    fn on_http_request_body(&mut self, body_size: usize, eos: bool) -> Action {
-        if !eos {
-            self.log(LogLevel::Trace, &format!("on_http_request_body called: size={}, streaming, waiting for full body.", body_size));
+    fn on_http_request_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        let Some(tool_name) = self.tool_name.as_deref() else {
             return Action::Continue;
-        }
-        self.log(LogLevel::Trace, &format!("on_http_request_body called: size={}, eos={}", body_size, eos));
-
-
-        if !self.transform_request {
-            self.log(LogLevel::Trace, "Skipping request body processing (not flagged).");
-            return Action::Continue;
-        }
-
-        if body_size == 0 {
-            self.log(LogLevel::Warn, "Received empty request body for JSON content type.");
-            let error_detail = FilterInternalErrorDetail {
-                code: "MCP_EMPTY_REQUEST_BODY".to_string(),
-                message: "Empty request body received for JSON content type".to_string(),
-            };
-            let error_response = FilterInternalError { error: error_detail };
-            let error_body_string = serde_json::to_string(&error_response).unwrap_or_else(|_| "{\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"Failed to serialize error\"}}".to_string());
-            let error_bytes = error_body_string.into_bytes();
-            let content_length_str = error_bytes.len().to_string();
-
-            self.send_http_response(
-                400,
-                vec![
-                    (HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON),
-                    ("content-length", &content_length_str),
-                    ("x-mcp-filter-error", "true")
-                ],
-                Some(&error_bytes)
-            );
+        };
+        if !end_of_stream {
+            // Buffer the body until it is complete, then parse it as a whole.
             return Action::Pause;
         }
-
-        if let Some(body_bytes) = self.get_http_request_body(0, body_size) {
-            match self.transform_to_mcp(&body_bytes) {
-                Ok(mcp_body) => {
-                    self.log(LogLevel::Info, "Successfully transformed request to MCP format.");
-                    self.set_http_request_body(0, mcp_body.len(), &mcp_body);
-                    Action::Continue
-                }
-                Err((status_code, error_code_str, error_message_str)) => {
-                    self.log(LogLevel::Error, &format!("Failed to transform request to MCP: {}", error_message_str));
-                    let error_detail = FilterInternalErrorDetail {
-                        code: error_code_str,
-                        message: error_message_str,
-                    };
-                    let error_response = FilterInternalError { error: error_detail };
-                    let error_body_string = serde_json::to_string(&error_response).unwrap_or_else(|_| "{\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"Failed to serialize error\"}}".to_string());
-                    let error_bytes = error_body_string.into_bytes();
-                    let content_length_string = error_bytes.len().to_string();
-
-                    self.send_http_response(
-                        status_code,
-                        vec![
-                            (HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON),
-                            ("content-length", &content_length_string),
-                            ("x-mcp-filter-error", "true")
-                        ],
-                        Some(&error_bytes)
-                    );
-                    return Action::Pause;
-                }
-            }
-        } else {
-            self.log(LogLevel::Error, &format!("Failed to get request body chunk (size: {})", body_size));
-            let error_detail = FilterInternalErrorDetail {
-                code: "MCP_INTERNAL_REQUEST_ERROR".to_string(),
-                message: "Internal filter error: failed to retrieve request body".to_string(),
-            };
-            let error_response = FilterInternalError { error: error_detail };
-            let error_body_string = serde_json::to_string(&error_response).unwrap_or_else(|_| "{\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"Failed to serialize error\"}}".to_string());
-            let error_bytes = error_body_string.into_bytes();
-            let content_length_str = error_bytes.len().to_string();
-            self.send_http_response(
-                500,
-                vec![
-                    (HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON),
-                    ("content-length", &content_length_str),
-                    ("x-mcp-filter-error", "true")
-                ],
-                Some(&error_bytes)
-            );
-            Action::Pause
+        if body_size == 0 {
+            return self.send_error(400, empty_body_error());
         }
+        let body = self.get_http_request_body(0, body_size).unwrap_or_default();
+        let arguments = match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(arguments)) => arguments,
+            Ok(_) => {
+                return self.send_error(
+                    400,
+                    ErrorBody::new(
+                        "MCP_INVALID_ARGUMENTS",
+                        "Tool arguments must be a JSON object",
+                    ),
+                )
+            }
+            Err(e) => {
+                return self.send_error(
+                    400,
+                    ErrorBody::new(
+                        "MCP_REQUEST_PARSE_ERROR",
+                        format!("Request body is not valid JSON: {}", e),
+                    ),
+                )
+            }
+        };
+        let request = CallToolRequest {
+            jsonrpc: "2.0",
+            id: Uuid::new_v4().to_string(),
+            method: "tools/call",
+            params: CallToolParams {
+                name: tool_name,
+                arguments,
+                meta: std::mem::take(&mut self.request_meta),
+            },
+        };
+        self.set_http_request_body(0, body_size, &to_json(&request));
+        debug!("Sent tools/call request for tool {}", tool_name);
+        Action::Continue
     }
 
-    // --- Response Path ---
-
-    fn on_http_response_headers(&mut self, _num_headers: usize, _eos: bool) -> Action {
-        self.log(LogLevel::Trace, "on_http_response_headers called");
-        self.transform_response = false;
-
-        if let Some(content_type) = self.get_http_response_header(HEADER_CONTENT_TYPE) {
-            if content_type.to_lowercase().starts_with(CONTENT_TYPE_JSON) {
-                self.log(LogLevel::Debug, "Response Content-Type is JSON. Preparing for transformation.");
-                self.transform_response = true;
-            } else {
-                self.log(LogLevel::Debug, &format!("Skipping non-JSON response transformation (Content-Type: {})", content_type));
-            }
+    fn on_http_response_headers(&mut self, _: usize, _: bool) -> Action {
+        if self.tool_name.is_none() {
+            return Action::Continue;
+        }
+        let content_type = self.get_http_response_header("content-type");
+        self.response_format = if has_media_type(content_type.as_deref(), "application/json") {
+            Some(ResponseFormat::Json)
+        } else if has_media_type(content_type.as_deref(), "text/event-stream") {
+            Some(ResponseFormat::EventStream)
         } else {
-            self.log(LogLevel::Debug, "Skipping response transformation (no Content-Type header).");
+            // For example an authorization challenge from the MCP server.
+            None
+        };
+        if self.response_format.is_some() {
+            // The agent always receives a single JSON object.
+            self.set_http_response_header("content-type", Some("application/json"));
+            self.set_http_response_header("content-length", None);
         }
         Action::Continue
     }
 
-    fn on_http_response_body(&mut self, body_size: usize, eos: bool) -> Action {
-        if !eos {
-            self.log(LogLevel::Trace, &format!("on_http_response_body called: size={}, streaming, waiting for full body.", body_size));
+    fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        let Some(format) = self.response_format else {
             return Action::Continue;
+        };
+        if !end_of_stream {
+            // Buffer the body until it is complete, then parse it as a whole.
+            return Action::Pause;
         }
-        self.log(LogLevel::Trace, &format!("on_http_response_body called: size={}, eos={}", body_size, eos));
-
-        if !self.transform_response {
-            self.log(LogLevel::Trace, "Skipping response body processing (not flagged).");
-            return Action::Continue;
-        }
-
-        if body_size == 0 {
-            self.log(LogLevel::Debug, "Processing empty response body for JSON type.");
-            let empty_json_bytes = b"{}"; // Client expects an empty JSON object
-            self.set_http_response_body(0, empty_json_bytes.len(), empty_json_bytes);
-            return Action::Continue;
-        }
-
-        if let Some(body_bytes) = self.get_http_response_body(0, body_size) {
-            match self.transform_from_mcp(&body_bytes) {
-                Ok(original_result_body_bytes) => {
-                    self.log(LogLevel::Info, "Successfully transformed MCP response back to original format.");
-                    self.set_http_response_body(0, original_result_body_bytes.len(), &original_result_body_bytes);
-                    Action::Continue
-                }
-                Err((status_code, error_body_string)) => {
-                    self.log(LogLevel::Warn, &format!(
-                        "MCP transformation failed or tool returned error (status {}): {}",
-                        status_code, error_body_string
-                    ));
-                    let error_bytes = error_body_string.into_bytes();
-                    let content_length_str = error_bytes.len().to_string();
-                    self.send_http_response(
-                        status_code,
-                        vec![
-                            (HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON),
-                            ("content-length", &content_length_str),
-                            ("x-mcp-filter-error", "true")
-                        ],
-                        Some(&error_bytes)
-                    );
-                    Action::Pause
-                }
+        let body = self
+            .get_http_response_body(0, body_size)
+            .unwrap_or_default();
+        let response = match format {
+            ResponseFormat::Json => match parse_json_rpc(&body) {
+                Some(response) => Ok(response),
+                // Not JSON-RPC, for example an OAuth error from the MCP
+                // server: the agent receives it unchanged.
+                None => return Action::Continue,
+            },
+            ResponseFormat::EventStream => find_event_stream_response(&body).ok_or_else(|| {
+                ErrorBody::new(
+                    "MCP_RESPONSE_PARSE_ERROR",
+                    "MCP server stream has no JSON-RPC response",
+                )
+            }),
+        };
+        // An immediate response is not possible here, because the response
+        // may already be streaming to the agent. Errors are returned in the
+        // body instead, with the status code sent by the MCP server.
+        let agent_body = match response.and_then(translate_response) {
+            Ok(result) => to_json(&result),
+            Err(error) => {
+                warn!(
+                    "Returning {} to the agent: {}",
+                    error.error.code, error.error.message
+                );
+                to_json(&error)
             }
-        } else {
-            self.log(LogLevel::Error, &format!("Failed to get response body chunk (size: {})", body_size));
-            let error_detail = FilterInternalErrorDetail {
-                code: "MCP_INTERNAL_RESPONSE_ERROR".to_string(),
-                message: "Internal filter error: failed to retrieve response body".to_string(),
-            };
-            let error_response = FilterInternalError { error: error_detail };
-            let error_body_string = serde_json::to_string(&error_response).unwrap_or_else(|_| "{\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"Failed to serialize error\"}}".to_string());
-            let error_bytes = error_body_string.into_bytes();
-            let content_length_str = error_bytes.len().to_string();
-            self.send_http_response(
-                500,
-                vec![
-                    (HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON),
-                    ("content-length", &content_length_str),
-                    ("x-mcp-filter-error", "true")
-                ],
-                Some(&error_bytes)
-            );
-            Action::Pause
-        }
+        };
+        self.set_http_response_body(0, body_size, &agent_body);
+        Action::Continue
     }
 }
 
-// --- Helper Functions & Optional Lifecycle Methods within MCPFilter ---
 impl MyHttpContext {
-
-    // Custom log function to add context ID prefix
-    fn log(&self, level: LogLevel, message: &str) {
-        let prefixed_message = format!("[MCPFilter ctx={}] {}", self.context_id, message);
-        proxy_wasm::hostcalls::log(level, &prefixed_message).unwrap_or_else(|e| {
-            eprintln!("[WASM Filter Log Error ctx={}] Failed host log: {:?}. Message: {}", self.context_id, e, message);
-        });
+    // Rejects the agent request with an immediate JSON error response.
+    fn send_error(&mut self, status_code: u32, error: ErrorBody) -> Action {
+        warn!(
+            "Rejecting tool call with {}: {}",
+            error.error.code, error.error.message
+        );
+        // The response is generated here, so it must not be translated.
+        self.tool_name = None;
+        self.send_http_response(
+            status_code,
+            vec![
+                ("content-type", "application/json"),
+                ("x-mcp-filter-error", "true"),
+            ],
+            Some(&to_json(&error)),
+        );
+        Action::Pause
     }
+}
 
-    // --- Transformation Logic ---
+fn empty_body_error() -> ErrorBody {
+    ErrorBody::new(
+        "MCP_EMPTY_REQUEST_BODY",
+        "Tool arguments must be sent as a JSON object body",
+    )
+}
 
-    fn transform_to_mcp(&self, body: &[u8]) -> Result<Vec<u8>, (u32, String, String)> { // status, error_code_string, error_message_string
-        let original_request: Value = serde_json::from_slice(body)
-            .map_err(|e| {
-                self.log(LogLevel::Warn, &format!("Failed to parse request as JSON: {}", e));
-                (400, "MCP_REQUEST_PARSE_ERROR".to_string(), format!("Failed to parse request as JSON: {}", e))
-            })?;
+// Tool names SHOULD only use these characters, which also makes them safe to
+// send in the `Mcp-Name` header without Base64 encoding.
+fn is_valid_tool_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
 
-        self.log(LogLevel::Trace, &format!("Parsed original request: {:?}", original_request));
+// Compares the media type of a Content-Type value, ignoring parameters such
+// as `charset`.
+fn has_media_type(content_type: Option<&str>, media_type: &str) -> bool {
+    content_type.map_or(false, |value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case(media_type)
+    })
+}
 
-        let method = original_request
-            .get("method")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                self.log(LogLevel::Warn, "Missing or empty 'method' in original request");
-                (400, "MCP_MISSING_METHOD".to_string(), "Missing or empty 'method' in original request".to_string())
-            })?
-            .to_string();
+// Parses a JSON-RPC 2.0 message. Returns None for other JSON, such as an
+// OAuth error.
+fn parse_json_rpc(data: &[u8]) -> Option<JsonRpcMessage> {
+    serde_json::from_slice::<JsonRpcMessage>(data)
+        .ok()
+        .filter(|message| message.jsonrpc == "2.0")
+}
 
-        let original_params = original_request.get("params").cloned().unwrap_or(Value::Null);
-
-        let timestamp_str = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let message_id = Uuid::new_v4().to_string();
-
-        let context = MCPContext {
-            conversation_id: self.extracted_context.get(CONTEXT_HEADER_CONVERSATION_ID).cloned(),
-            message_id,
-            user_id: self.extracted_context.get(CONTEXT_HEADER_USER_ID).cloned(),
-            timestamp: timestamp_str,
-            trace_id: self.extracted_context.get(CONTEXT_HEADER_TRACE_ID).cloned(),
-        };
-
-        let mcp_params = if original_params.is_null() || (original_params.is_object() && original_params.as_object().map_or(false, |o| o.is_empty())) {
-            MCPParams::ContextOnly { context }
-        } else {
-            MCPParams::WithOriginalParams { context, original_params }
-        };
-
-        let mcp_request = MCPRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Uuid::new_v4().to_string(), // New ID for MCP request
-            method,
-            params: mcp_params,
-        };
-
-        let mcp_json_bytes = serde_json::to_vec(&mcp_request)
-            .map_err(|e| {
-                self.log(LogLevel::Error, &format!("Failed to serialize MCP request: {}", e));
-                (500, "MCP_INTERNAL_SERIALIZATION_ERROR".to_string(), format!("Internal filter error: Failed to serialize MCP request: {}", e))
-            })?;
-
-        self.log(LogLevel::Debug, &format!("Transformed MCP request body: {}", String::from_utf8_lossy(&mcp_json_bytes)));
-        Ok(mcp_json_bytes)
+// Translates the JSON-RPC response of the MCP server into the body returned
+// to the agent: the tool result, or an error.
+fn translate_response(response: JsonRpcMessage) -> Result<Map<String, Value>, ErrorBody> {
+    if let Some(error) = response.error {
+        let mut body = ErrorBody::new("MCP_PROTOCOL_ERROR", "MCP server returned an error");
+        body.error.details = Some(error);
+        return Err(body);
     }
-
-    fn transform_from_mcp(&self, body: &[u8]) -> Result<Vec<u8>, (u32, String)> { // status_code_hint, client_facing_error_body_string
-        let mcp_response: MCPResponse = serde_json::from_slice(body)
-            .map_err(|e| {
-                self.log(LogLevel::Warn, &format!("Failed to parse MCP response JSON: {}", e));
-                let err_detail = FilterInternalErrorDetail {
-                    code: "MCP_RESPONSE_PARSE_ERROR".to_string(),
-                    message: format!("Failed to parse MCP response JSON: {}", e),
-                };
-                let err_response = FilterInternalError { error: err_detail };
-                (502, serde_json::to_string(&err_response).unwrap_or_default())
-            })?;
-
-        self.log(LogLevel::Trace, &format!("Parsed MCP response: {:?}", mcp_response));
-
-        if let Some(error_payload) = mcp_response.error { // error_payload is MCPError
-            self.log(LogLevel::Warn, &format!("MCP tool returned error: code={}, message={}", error_payload.code, error_payload.message));
-            let client_error_detail = ClientFacingErrorDetail {
-                code: "MCP_TOOL_ERROR".to_string(), // Generic code for "tool returned an error"
-                message: "Error received from downstream tool.".to_string(), // Generic message
-                details: Some(error_payload), // Embed the original MCPError
-            };
-            let client_error_response = ClientFacingError { error: client_error_detail };
-            let client_error_string = serde_json::to_string(&client_error_response).unwrap_or_else(|e_ser|{
-                self.log(LogLevel::Critical, &format!("Failed to serialize client-facing error JSON: {}", e_ser));
-                json!({"error": {"code": "MCP_ERROR_SERIALIZATION_ERROR", "message": "Failed to serialize MCP error details"}}).to_string()
-            });
-            // Use 502 Bad Gateway when the upstream tool explicitly returns an error.
-            // The actual HTTP status from the tool (if available in error_payload.code) might be used
-            // or a mapping could be applied. For now, 502 is a safe bet for "bad response from upstream".
-            return Err((502, client_error_string));
+    let Some(Value::Object(mut result)) = response.result else {
+        return Err(ErrorBody::new(
+            "MCP_INVALID_RESPONSE",
+            "MCP response has no result object",
+        ));
+    };
+    // Tool execution errors (`isError: true`) are results too: they are
+    // returned to the agent so that the model can correct the call.
+    match result.remove("resultType") {
+        // Servers on revisions before 2026-07-28 do not send resultType.
+        None => Ok(result),
+        Some(Value::String(result_type)) if result_type == "complete" => Ok(result),
+        // The plugin declares no client capabilities, so the server can only
+        // ask for a retry of the request with its `requestState`. The plugin
+        // does not retry requests, so the result is returned as an error.
+        Some(result_type @ Value::String(_)) if result_type == "input_required" => {
+            result.insert("resultType".to_string(), result_type);
+            let mut body = ErrorBody::new(
+                "MCP_INPUT_REQUIRED",
+                "MCP server returned an input_required result, which this plugin does not support",
+            );
+            body.error.details = Some(Value::Object(result));
+            Err(body)
         }
+        Some(_) => Err(ErrorBody::new(
+            "MCP_INVALID_RESPONSE",
+            "MCP result has an unsupported resultType",
+        )),
+    }
+}
 
-        match mcp_response.result {
-            Some(result_value) => {
-                let result_bytes = serde_json::to_vec(&result_value)
-                    .map_err(|e| {
-                        self.log(LogLevel::Error, &format!("Failed to serialize extracted MCP result: {}", e));
-                        let err_detail = FilterInternalErrorDetail {
-                            code: "MCP_RESULT_SERIALIZATION_ERROR".to_string(),
-                            message: format!("Internal filter error: Failed to serialize MCP result: {}", e),
-                        };
-                        let err_response = FilterInternalError { error: err_detail };
-                        (500, serde_json::to_string(&err_response).unwrap_or_default())
-                    })?;
-                self.log(LogLevel::Debug, &format!("Extracted result for client: {}", String::from_utf8_lossy(&result_bytes)));
-                Ok(result_bytes)
+// Returns the JSON-RPC response from a Server-Sent Events stream, skipping the
+// notifications, such as progress updates, that the server can send before it.
+fn find_event_stream_response(body: &[u8]) -> Option<JsonRpcMessage> {
+    let mut data = String::new();
+    // An empty line ends an event. The final empty line also ends an event
+    // that is not followed by one before the stream closes.
+    for line in String::from_utf8_lossy(body)
+        .lines()
+        .chain(std::iter::once(""))
+    {
+        if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
             }
-            None => {
-                self.log(LogLevel::Error, "Invalid MCP response: missing both 'result' and 'error' fields.");
-                let err_detail = FilterInternalErrorDetail {
-                    code: "MCP_INVALID_RESPONSE".to_string(),
-                    message: "Invalid response from MCP tool: missing 'result' and 'error'".to_string(),
-                };
-                let err_response = FilterInternalError { error: err_detail };
-                Err((502, serde_json::to_string(&err_response).unwrap_or_default()))
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+        } else if line.is_empty() && !data.is_empty() {
+            match parse_json_rpc(data.as_bytes()) {
+                Some(message) if message.method.is_none() => return Some(message),
+                _ => data.clear(),
             }
         }
     }
+    None
+}
+
+// Serializing these types cannot fail: all map keys are strings.
+fn to_json<T: Serialize>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_default()
 }
 // [END serviceextensions_plugin_mcp_translation]
