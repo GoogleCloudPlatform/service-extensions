@@ -32,6 +32,12 @@ filegroup(
 
 # Workspace Member Dependencies
 alias(
+    name = "base64",
+    actual = "@cu__base64-0.22.1//:base64",
+    tags = ["manual"],
+)
+
+alias(
     name = "cookie",
     actual = "@cu__cookie-0.16.2//:cookie",
     tags = ["manual"],

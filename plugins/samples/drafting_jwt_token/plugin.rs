@@ -12,118 +12,156 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// [START serviceextensions_plugin_jwt_generator]
+// [START serviceextensions_plugin_drafting_jwt_token]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use log::{error, info, warn};
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use base64::{Engine as _, engine::general_purpose};
+use std::time::UNIX_EPOCH;
 
 type HmacSha256 = Hmac<Sha256>;
+
+// Tolerance applied to "exp" and "nbf" checks so that tokens generated on a
+// machine with a slightly different clock are still accepted.
+const CLOCK_SKEW_SECONDS: i64 = 60;
+
+const DEFAULT_EXPIRATION_MINUTES: i64 = 60;
+// Upper bound for token lifetimes (one year).
+const MAX_EXPIRATION_MINUTES: i64 = 365 * 24 * 60;
+
+const DEFAULT_SECRET_KEY: &str = "default_secret_key_change_me";
+
+// Base64url encoding of the JOSE header {"alg":"HS256","typ":"JWT"}.
+const ENCODED_JWT_HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 
 proxy_wasm::main! {{
     proxy_wasm::set_log_level(LogLevel::Info);
     proxy_wasm::set_root_context(|_| -> Box<dyn RootContext> {
-        Box::new(JwtRootContext {
-            config: None,
-        })
+        Box::new(JwtRootContext { state: None })
     });
 }}
 
-// Configuration structures
-#[derive(Debug, Deserialize, Clone)]
-struct PluginConfig {
-    secret_key: String,
-    default_expiration_minutes: Option<i64>,
-    data: HashMap<String, UserEntitlements>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct UserEntitlements {
+// Public claims added to a user's tokens.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Entitlements {
     plan: String,
     permissions: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    roles: Option<Vec<String>>,
+    roles: Vec<String>,
 }
 
-// JWT structures
-#[derive(Debug, Serialize)]
-struct JwtHeader {
-    alg: String,
-    typ: String,
+// Plugin configuration, supplied as JSON (see config.data).
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Config {
+    // HMAC-SHA256 signing key.
+    secret_key: String,
+    // Token lifetime used when the request does not override it.
+    default_expiration_minutes: i64,
+    // Entitlements keyed by user ID.
+    data: HashMap<String, Entitlements>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct JwtPayload {
+// JWT payload with registered and public claims. Claims this plugin does not
+// issue are ignored when a token is parsed.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Claims {
+    #[serde(skip_serializing_if = "String::is_empty")]
     sub: String,
     exp: i64,
     nbf: i64,
     iat: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    plan: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    permissions: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    roles: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    plan: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    permissions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    roles: Vec<String>,
 }
 
-// Response structures
-#[derive(Debug, Serialize)]
+// Response body of the token generation endpoint.
+#[derive(Serialize)]
 struct TokenResponse {
     token: String,
     expires_in: i64,
-    token_type: String,
+    token_type: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+// Response body of the token verification endpoint.
+#[derive(Serialize)]
 struct VerifyResponse {
     valid: bool,
-    message: String,
+    message: &'static str,
 }
 
-// Root context for plugin configuration
+fn is_valid_expiration(minutes: i64) -> bool {
+    minutes > 0 && minutes <= MAX_EXPIRATION_MINUTES
+}
+
+// State shared by all requests, built once in on_configure.
+struct State {
+    config: Config,
+    // HMAC-SHA256 keyed with the secret key; cloned for every signature.
+    mac: HmacSha256,
+}
+
 struct JwtRootContext {
-    config: Option<Rc<PluginConfig>>,
+    state: Option<Rc<State>>,
 }
 
 impl Context for JwtRootContext {}
 
 impl RootContext for JwtRootContext {
-    fn on_configure(&mut self, _plugin_configuration_size: usize) -> bool {
-        if let Some(config_bytes) = self.get_plugin_configuration() {
-            match serde_json::from_slice::<PluginConfig>(&config_bytes) {
-                Ok(config) => {
-                    info!(
-                        "JWT Plugin configured with {} KV store entries",
-                        config.data.len()
-                    );
-                    self.config = Some(Rc::new(config));
-                    true
-                }
-                Err(e) => {
-                    error!("Failed to parse configuration: {}", e);
-                    false
-                }
+    fn on_configure(&mut self, _: usize) -> bool {
+        // Typed parsing rejects fields of the wrong type; unknown fields are
+        // rejected too so that typos in the configuration are reported.
+        let data = self.get_plugin_configuration().unwrap_or_default();
+        let mut config: Config = match serde_json::from_slice(&data) {
+            Ok(config) => config,
+            Err(e) => {
+                error!("Configuration parse error: {}", e);
+                return false;
             }
-        } else {
-            warn!("No configuration provided, using defaults");
-            self.config = Some(Rc::new(PluginConfig {
-                secret_key: "default_secret_key_change_me".to_string(),
-                default_expiration_minutes: Some(60),
-                data: HashMap::new(),
-            }));
-            true
+        };
+
+        if config.secret_key.is_empty() {
+            warn!("No secret_key configured, using default (INSECURE)");
+            config.secret_key = DEFAULT_SECRET_KEY.to_string();
         }
+
+        if config.default_expiration_minutes == 0 {
+            config.default_expiration_minutes = DEFAULT_EXPIRATION_MINUTES;
+        } else if !is_valid_expiration(config.default_expiration_minutes) {
+            error!(
+                "default_expiration_minutes must be between 1 and {}",
+                MAX_EXPIRATION_MINUTES
+            );
+            return false;
+        }
+
+        let mac = match HmacSha256::new_from_slice(config.secret_key.as_bytes()) {
+            Ok(mac) => mac,
+            Err(e) => {
+                error!("Invalid secret_key: {}", e);
+                return false;
+            }
+        };
+
+        info!("Loaded {} entries into entitlements", config.data.len());
+        self.state = Some(Rc::new(State { config, mac }));
+        true
     }
 
-    fn create_http_context(&self, _context_id: u32) -> Option<Box<dyn HttpContext>> {
-        Some(Box::new(JwtHttpContext {
-            config: self.config.clone(),
-        }))
+    fn create_http_context(&self, _: u32) -> Option<Box<dyn HttpContext>> {
+        let state = Rc::clone(self.state.as_ref()?);
+        Some(Box::new(JwtHttpContext { state }))
     }
 
     fn get_type(&self) -> Option<ContextType> {
@@ -131,319 +169,224 @@ impl RootContext for JwtRootContext {
     }
 }
 
-// HTTP context for request handling
 struct JwtHttpContext {
-    config: Option<Rc<PluginConfig>>,
+    state: Rc<State>,
 }
 
 impl Context for JwtHttpContext {}
 
+// Headers are read as bytes: the string getters of the SDK panic on values
+// that are not valid UTF-8.
 impl HttpContext for JwtHttpContext {
-    fn on_http_request_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
-        let path = match self.get_http_request_header(":path") {
-            Some(p) => p,
-            None => {
-                error!("Failed to get :path header");
-                return Action::Continue;
-            }
-        };
+    fn on_http_request_headers(&mut self, _: usize, _: bool) -> Action {
+        // Fail closed: every request must carry :path and :method.
+        let path = self
+            .get_http_request_header_bytes(":path")
+            .unwrap_or_default();
+        let method = self
+            .get_http_request_header_bytes(":method")
+            .unwrap_or_default();
+        if path.is_empty() || method.is_empty() {
+            self.send_text_response(400, "Missing :path or :method header");
+            return Action::Pause;
+        }
 
-        let method = self.get_http_request_header(":method").unwrap_or_default();
-
-        // Route to appropriate handler
-        match (path.as_str(), method.as_str()) {
-            ("/generate-token", "POST") => self.handle_generate_token(),
-            ("/verify-token", "GET") => self.handle_verify_token(),
-            _ => self.handle_protected_endpoint(),
+        match (path.as_slice(), method.as_slice()) {
+            (b"/generate-token", b"POST") => self.handle_generate_token(),
+            (b"/verify-token", b"GET") => self.handle_verify_token(),
+            _ => self.handle_protected_request(),
         }
     }
 }
 
 impl JwtHttpContext {
-    fn handle_generate_token(&mut self) -> Action {
-        // Get user_id from header
-        let user_id = match self.get_http_request_header("x-user-id") {
-            Some(id) if !id.is_empty() => id,
+    fn handle_generate_token(&self) -> Action {
+        let user_id = match self.get_http_request_header_bytes("x-user-id") {
+            Some(user_id) if !user_id.is_empty() => user_id,
             _ => {
-                self.send_json_response(
-                    400,
-                    &serde_json::json!({"error": "Missing x-user-id header"})
-                );
+                self.send_text_response(400, "Missing x-user-id header");
+                return Action::Pause;
+            }
+        };
+        let user_id = match String::from_utf8(user_id) {
+            Ok(user_id) => user_id,
+            Err(_) => {
+                self.send_text_response(400, "Invalid x-user-id header");
                 return Action::Pause;
             }
         };
 
-        // Get optional expiration override
-        let config = self.config.as_ref().unwrap();
-        let default_exp = config.default_expiration_minutes.unwrap_or(60);
-        let expiration_minutes = self
-            .get_http_request_header("x-expiration-minutes")
-            .and_then(|exp| exp.parse::<i64>().ok())
-            .unwrap_or(default_exp);
+        // Optional expiration override; invalid values fall back to the default.
+        let expiration = self
+            .get_http_request_header_bytes("x-expiration-minutes")
+            .and_then(|value| std::str::from_utf8(&value).ok()?.parse().ok())
+            .filter(|minutes| is_valid_expiration(*minutes))
+            .unwrap_or(self.state.config.default_expiration_minutes);
 
-        // Generate JWT
-        match self.generate_jwt(&user_id, expiration_minutes) {
-            Ok(token) => {
-                let response = TokenResponse {
+        match self.generate_jwt(user_id, expiration) {
+            Ok(token) => self.send_json_response(
+                200,
+                &TokenResponse {
                     token,
-                    expires_in: expiration_minutes * 60,
-                    token_type: "Bearer".to_string(),
-                };
-                self.send_json_response(200, &response);
-            }
+                    expires_in: expiration * 60,
+                    token_type: "Bearer",
+                },
+            ),
             Err(e) => {
                 error!("Failed to generate JWT: {}", e);
-                self.send_json_response(
-                    500,
-                    &serde_json::json!({"error": "Failed to generate token"})
-                );
+                self.send_text_response(500, "Failed to generate token");
             }
         }
-
         Action::Pause
     }
 
-    fn handle_verify_token(&mut self) -> Action {
-        // Get Authorization header
-        let auth_header = match self.get_http_request_header("authorization") {
-            Some(h) if !h.is_empty() => h,
+    fn handle_verify_token(&self) -> Action {
+        let authorization = match self.get_http_request_header_bytes("authorization") {
+            Some(authorization) if !authorization.is_empty() => authorization,
             _ => {
-                self.send_json_response(
-                    401,
-                    &VerifyResponse {
-                        valid: false,
-                        message: "Missing Authorization header".to_string(),
-                    }
-                );
+                self.send_text_response(401, "Missing Authorization header");
+                return Action::Pause;
+            }
+        };
+        let Some(token) = authorization.strip_prefix(b"Bearer ") else {
+            self.send_text_response(401, "Invalid Authorization format");
+            return Action::Pause;
+        };
+
+        let response = match self.verify_jwt(token) {
+            Ok(_) => VerifyResponse {
+                valid: true,
+                message: "Token is valid",
+            },
+            Err(message) => VerifyResponse {
+                valid: false,
+                message,
+            },
+        };
+        self.send_json_response(if response.valid { 200 } else { 401 }, &response);
+        Action::Pause
+    }
+
+    // Validates the Bearer token of any other request, if present, and
+    // forwards the user claims to the backend.
+    fn handle_protected_request(&self) -> Action {
+        let Some(authorization) = self.get_http_request_header_bytes("authorization") else {
+            return Action::Continue;
+        };
+        let Some(token) = authorization.strip_prefix(b"Bearer ") else {
+            return Action::Continue;
+        };
+
+        let claims = match self.verify_jwt(token) {
+            Ok(claims) => claims,
+            Err(message) => {
+                self.send_text_response(401, &format!("Unauthorized: {}", message));
                 return Action::Pause;
             }
         };
 
-        // Extract Bearer token
-        if !auth_header.starts_with("Bearer ") {
-            self.send_json_response(
-                401,
-                &VerifyResponse {
-                    valid: false,
-                    message: "Invalid Authorization format".to_string(),
-                }
-            );
-            return Action::Pause;
+        if !claims.sub.is_empty() {
+            self.add_http_request_header("x-jwt-user", &claims.sub);
         }
-
-        let token = &auth_header[7..];
-
-        // Verify token
-        match self.verify_jwt(token) {
-            Ok(_) => {
-                self.send_json_response(
-                    200,
-                    &VerifyResponse {
-                        valid: true,
-                        message: "Token is valid".to_string(),
-                    }
-                );
-            }
-            Err(e) => {
-                self.send_json_response(
-                    401,
-                    &VerifyResponse {
-                        valid: false,
-                        message: e,
-                    }
-                );
-            }
+        if !claims.plan.is_empty() {
+            self.add_http_request_header("x-jwt-plan", &claims.plan);
         }
-
-        Action::Pause
-    }
-
-    fn handle_protected_endpoint(&mut self) -> Action {
-        // Get Authorization header
-        let auth_header = match self.get_http_request_header("authorization") {
-            Some(h) if !h.is_empty() => h,
-            None => return Action::Continue, // No token, continue to upstream
-        };
-
-        // Check if it's a Bearer token
-        if !auth_header.starts_with("Bearer ") {
-            return Action::Continue;
-        }
-
-        let token = &auth_header[7..];
-
-        // Verify token
-        if let Err(e) = self.verify_jwt(token) {
-            self.send_http_response(
-                401,
-                vec![("Content-Type", "text/plain")],
-                Some(format!("Unauthorized: {}", e).as_bytes())
-            );
-            return Action::Pause;
-        }
-
-        // Extract payload and add headers for downstream services
-        if let Ok(payload) = self.decode_payload(token) {
-            self.add_http_request_header("x-jwt-user", &payload.sub);
-            if let Some(plan) = payload.plan {
-                self.add_http_request_header("x-jwt-plan", &plan);
-            }
-        }
-
         Action::Continue
     }
 
-    fn generate_jwt(&self, user_id: &str, expiration_minutes: i64) -> Result<String, String> {
-        let config = self.config.as_ref().ok_or("No configuration available")?;
-        
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| format!("System time error: {}", e))?
-            .as_secs() as i64;
+    fn generate_jwt(&self, user_id: String, expiration_minutes: i64) -> serde_json::Result<String> {
+        let now = self.now_seconds();
 
-        let exp = now + (expiration_minutes * 60);
-
-        // Create JWT header
-        let header = JwtHeader {
-            alg: "HS256".to_string(),
-            typ: "JWT".to_string(),
+        // Public claims from the user's entitlements; unknown users get the free
+        // tier.
+        let (plan, permissions, roles) = match self.state.config.data.get(&user_id) {
+            Some(entitlements) => (
+                entitlements.plan.clone(),
+                entitlements.permissions.clone(),
+                entitlements.roles.clone(),
+            ),
+            None => ("free".to_string(), Vec::new(), Vec::new()),
         };
-
-        // Get user entitlements from KV store
-        let entitlements = self.get_user_entitlements(user_id);
-
-        // Create JWT payload
-        let payload = JwtPayload {
-            sub: user_id.to_string(),
-            exp,
+        let claims = Claims {
+            sub: user_id,
+            exp: now + expiration_minutes * 60,
             nbf: now,
             iat: now,
-            plan: Some(entitlements.plan),
-            permissions: Some(entitlements.permissions),
-            roles: entitlements.roles,
+            plan,
+            permissions,
+            roles,
+        };
+        let claims_json = serde_json::to_vec(&claims)?;
+
+        // Sign "<header>.<payload>" and append the signature.
+        let mut token = format!("{}.", ENCODED_JWT_HEADER);
+        URL_SAFE_NO_PAD.encode_string(claims_json, &mut token);
+        let mut mac = self.state.mac.clone();
+        mac.update(token.as_bytes());
+        token.push('.');
+        URL_SAFE_NO_PAD.encode_string(mac.finalize().into_bytes(), &mut token);
+        Ok(token)
+    }
+
+    // Checks the signature and time claims of the token and returns its
+    // claims. The error message is safe to return to the client.
+    fn verify_jwt(&self, token: &[u8]) -> Result<Claims, &'static str> {
+        let mut parts = token.split(|&byte| byte == b'.');
+        let (Some(header), Some(payload), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("Invalid token format");
         };
 
-        // Encode header
-        let header_json = serde_json::to_string(&header)
-            .map_err(|e| format!("Failed to serialize header: {}", e))?;
-        let header_encoded = base64_url_encode(header_json.as_bytes());
+        // verify_slice() compares in constant time so that response timing does
+        // not reveal how many leading bytes of a forged signature are correct.
+        let signature = URL_SAFE_NO_PAD
+            .decode(signature)
+            .map_err(|_| "Invalid signature")?;
+        let mut mac = self.state.mac.clone();
+        mac.update(&token[..header.len() + 1 + payload.len()]);
+        mac.verify_slice(&signature)
+            .map_err(|_| "Invalid signature")?;
 
-        // Encode payload
-        let payload_json = serde_json::to_string(&payload)
-            .map_err(|e| format!("Failed to serialize payload: {}", e))?;
-        let payload_encoded = base64_url_encode(payload_json.as_bytes());
+        let payload = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| "Invalid token encoding")?;
+        let claims: Claims =
+            serde_json::from_slice(&payload).map_err(|_| "Invalid token payload")?;
 
-        // Create signature
-        let signing_input = format!("{}.{}", header_encoded, payload_encoded);
-        let signature = self.hmac_sha256(&config.secret_key, &signing_input)?;
-        let signature_encoded = base64_url_encode(&signature);
-
-        // Assemble final JWT
-        Ok(format!("{}.{}", signing_input, signature_encoded))
+        let now = self.now_seconds();
+        if claims.exp < now - CLOCK_SKEW_SECONDS {
+            return Err("Token expired");
+        }
+        if claims.nbf > now + CLOCK_SKEW_SECONDS {
+            return Err("Token not yet valid");
+        }
+        Ok(claims)
     }
 
-    fn verify_jwt(&self, token: &str) -> Result<(), String> {
-        let config = self.config.as_ref().ok_or("No configuration available")?;
-
-        // Split token into parts
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
-            return Err("Invalid token format".to_string());
-        }
-
-        // Verify signature
-        let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let expected_signature = self.hmac_sha256(&config.secret_key, &signing_input)?;
-        let expected_signature_encoded = base64_url_encode(&expected_signature);
-
-        if parts[2] != expected_signature_encoded {
-            return Err("Invalid signature".to_string());
-        }
-
-        // Decode and verify payload
-        let payload_bytes = base64_url_decode(parts[1])
-            .map_err(|e| format!("Failed to decode payload: {}", e))?;
-        let payload: JwtPayload = serde_json::from_slice(&payload_bytes)
-            .map_err(|e| format!("Failed to parse payload: {}", e))?;
-
-        let now = SystemTime::now()
+    fn now_seconds(&self) -> i64 {
+        self.get_current_time()
             .duration_since(UNIX_EPOCH)
-            .map_err(|e| format!("System time error: {}", e))?
-            .as_secs() as i64;
-
-        // Verify expiration with a 1-minute buffer to tolerate clock skew between services.
-        if payload.exp < now - 60 {
-            return Err("Token expired".to_string());
-        }
-
-        // Verify not-before with a 1-minute buffer to tolerate clock skew between services.
-        if payload.nbf > now + 60 {
-            return Err("Token not yet valid".to_string());
-        }
-
-        Ok(())
+            .unwrap_or_default()
+            .as_secs() as i64
     }
 
-    fn decode_payload(&self, token: &str) -> Result<JwtPayload, String> {
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
-            return Err("Invalid token format".to_string());
-        }
-
-        let payload_bytes = base64_url_decode(parts[1])
-            .map_err(|e| format!("Failed to decode payload: {}", e))?;
-        serde_json::from_slice(&payload_bytes)
-            .map_err(|e| format!("Failed to parse payload: {}", e))
-    }
-
-    fn get_user_entitlements(&self, user_id: &str) -> UserEntitlements {
-        self.config
-            .as_ref()
-            .and_then(|c| c.data.get(user_id))
-            .cloned()
-            .unwrap_or_else(|| UserEntitlements {
-                plan: "free".to_string(),
-                permissions: vec![],
-                roles: None,
-            })
-    }
-
-    fn hmac_sha256(&self, key: &str, data: &str) -> Result<Vec<u8>, String> {
-        let mut mac = HmacSha256::new_from_slice(key.as_bytes())
-            .map_err(|e| format!("HMAC error: {}", e))?;
-        mac.update(data.as_bytes());
-        Ok(mac.finalize().into_bytes().to_vec())
-    }
-
-    fn send_json_response<T: Serialize>(&self, status_code: u32, data: &T) {
-        match serde_json::to_vec(data) {
-            Ok(body) => {
-                self.send_http_response(
-                    status_code,
-                    vec![("Content-Type", "application/json")],
-                    Some(&body)
-                );
-            }
+    fn send_json_response<T: Serialize>(&self, status_code: u32, body: &T) {
+        match serde_json::to_vec(body) {
+            Ok(body) => self.send_http_response(
+                status_code,
+                vec![("content-type", "application/json")],
+                Some(&body),
+            ),
             Err(e) => {
                 error!("Failed to serialize response: {}", e);
-                self.send_http_response(
-                    500,
-                    vec![("Content-Type", "application/json")],
-                    Some(b"{\"error\":\"internal server error\"}")
-                );
+                self.send_text_response(500, "Internal server error");
             }
         }
     }
-}
 
-// Base64 URL-safe encoding/decoding helpers
-fn base64_url_encode(data: &[u8]) -> String {
-    general_purpose::URL_SAFE_NO_PAD.encode(data)
+    fn send_text_response(&self, status_code: u32, message: &str) {
+        self.send_http_response(status_code, vec![], Some(message.as_bytes()));
+    }
 }
-
-fn base64_url_decode(data: &str) -> Result<Vec<u8>, String> {
-    general_purpose::URL_SAFE_NO_PAD
-        .decode(data)
-        .map_err(|e| format!("Base64 decode error: {}", e))
-}
-// [END serviceextensions_plugin_jwt_generator]
+// [END serviceextensions_plugin_drafting_jwt_token]
