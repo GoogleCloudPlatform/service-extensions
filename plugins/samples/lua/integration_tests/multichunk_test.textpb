@@ -1,22 +1,23 @@
-env {
-  log_path: "/dev/stdout"
-}
-
+env { log_path: "/dev/stdout" }
 test {
-  name: "MultiChunkRequestBodyTest"
+  name: "MultiChunkBodyTest"
+  num_chunks: 3
   request_headers {
-    input {
-      content: "GET / HTTP/1.1\r\n\r\n"
+    input { content: "GET / HTTP/1.1\r\n\r\n" }
+  }
+  request_body {
+    input { content: "Chunk 1Chunk 2Chunk 3" }
+    result {
+      log { regex: ".*LUA_TEST bodyChunks on request iterates over all chunks: PASS.*" }
     }
   }
-  num_chunks: 3
-  request_body {
-    input {
-      content: "Chunk 1Chunk 2Chunk 3"
-    }
+  response_headers {
+    input { content: "HTTP/1.1 200 OK\r\n\r\n" }
+  }
+  response_body {
+    input { content: "Resp 1Resp 2Resp 3" }
     result {
-      log { regex: ".*processed all chunks: Chunk 1Chunk 2Chunk 3.*" }
-      log { regex: ".*successfully finished iterating bodyChunks over multiple chunks, total: 3.*" }
+      log { regex: ".*LUA_TEST bodyChunks on response iterates over all chunks: PASS.*" }
     }
   }
 }
