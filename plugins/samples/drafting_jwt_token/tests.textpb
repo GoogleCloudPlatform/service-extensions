@@ -1,87 +1,215 @@
-# Generate JWT Token for Pro User
+env {
+  time_secs: 1735614000  # Tue Dec 31 2024 03:00:00 GMT+0000
+}
+# Pro user with an explicit expiration override gets a signed token.
 test {
-  name: "generate_jwt_token_pro_user"
-
-  request {
-    headers {
-      key: ":method"
-      value: "POST"
+  name: "GenerateTokenProUser"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/generate-token" }
+      header { key: "x-user-id" value: "user-451" }
+      header { key: "x-expiration-minutes" value: "120" }
     }
-    headers {
-      key: ":path"
-      value: "/generate-token"
-    }
-    headers {
-      key: ":authority"
-      value: "api.example.com"
-    }
-    headers {
-      key: "x-user-id"
-      value: "user-451"
-    }
-    headers {
-      key: "x-expiration-minutes"
-      value: "120"
-    }
-  }
-
-  expected_response {
-    status: 200
-    headers {
-      key: "content-type"
-      value: "application/json"
+    result {
+      immediate { http_status: 200 }
+      has_header { key: "content-type" value: "application/json" }
+      body { exact: '{"token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQ1MSIsImV4cCI6MTczNTYyMTIwMCwibmJmIjoxNzM1NjE0MDAwLCJpYXQiOjE3MzU2MTQwMDAsInBsYW4iOiJwcm8iLCJwZXJtaXNzaW9ucyI6WyJyZWFkOmRhdGEiLCJ3cml0ZTpkYXRhIiwiZGVsZXRlOmRhdGEiXSwicm9sZXMiOlsiZGV2ZWxvcGVyIiwiYWRtaW4iXX0.05cXByxcKwNuX8ce_VZAQsx4BooLjdM7EJoEr9yUqKQ","expires_in":7200,"token_type":"Bearer"}' }
     }
   }
 }
 
-# Generate JWT Token with Default Expiration
+# Without an override the configured default expiration is used.
 test {
-  name: "generate_jwt_token_default_expiration"
-
-  request {
-    headers {
-      key: ":method"
-      value: "POST"
+  name: "GenerateTokenDefaultExpiration"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/generate-token" }
+      header { key: "x-user-id" value: "user-789" }
     }
-    headers {
-      key: ":path"
-      value: "/generate-token"
+    result {
+      immediate { http_status: 200 }
+      has_header { key: "content-type" value: "application/json" }
+      body { exact: '{"token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTc4OSIsImV4cCI6MTczNTYxNzYwMCwibmJmIjoxNzM1NjE0MDAwLCJpYXQiOjE3MzU2MTQwMDAsInBsYW4iOiJlbnRlcnByaXNlIiwicGVybWlzc2lvbnMiOlsicmVhZDpkYXRhIiwid3JpdGU6ZGF0YSIsImRlbGV0ZTpkYXRhIiwiYWRtaW46dXNlcnMiLCJhZG1pbjpiaWxsaW5nIl0sInJvbGVzIjpbInN1cGVyX2FkbWluIl19.IHolYDxZtkYhdGQdQTRi1zW9--XimGHPbrzn39tNyDg","expires_in":3600,"token_type":"Bearer"}' }
     }
-    headers {
-      key: ":authority"
-      value: "api.example.com"
-    }
-    headers {
-      key: "x-user-id"
-      value: "user-789"
-    }
-  }
-
-  expected_response {
-    status: 200
   }
 }
 
-# Generate Token - Missing User ID
+# A non-numeric expiration override falls back to the default.
 test {
-  name: "generate_token_missing_user_id"
-
-  request {
-    headers {
-      key: ":method"
-      value: "POST"
+  name: "GenerateTokenInvalidExpiration"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/generate-token" }
+      header { key: "x-user-id" value: "user-123" }
+      header { key: "x-expiration-minutes" value: "abc" }
     }
-    headers {
-      key: ":path"
-      value: "/generate-token"
-    }
-    headers {
-      key: ":authority"
-      value: "api.example.com"
+    result {
+      immediate { http_status: 200 }
+      has_header { key: "content-type" value: "application/json" }
+      body { exact: '{"token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyIsImV4cCI6MTczNTYxNzYwMCwibmJmIjoxNzM1NjE0MDAwLCJpYXQiOjE3MzU2MTQwMDAsInBsYW4iOiJmcmVlIiwicGVybWlzc2lvbnMiOlsicmVhZDpkYXRhIl0sInJvbGVzIjpbInZpZXdlciJdfQ.kqcHRXCiLVg-UmZOAobEd8_rLG7A7oehttHU_9zTlMI","expires_in":3600,"token_type":"Bearer"}' }
     }
   }
+}
 
-  expected_response {
-    status: 400
+# Token generation requires x-user-id.
+test {
+  name: "GenerateTokenMissingUserId"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/generate-token" }
+    }
+    result {
+      immediate { http_status: 400 }
+      body { exact: 'Missing x-user-id header' }
+    }
+  }
+}
+
+# A token signed with the configured key is valid.
+test {
+  name: "VerifyValidToken"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/verify-token" }
+      header { key: "authorization" value: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQ1MSIsImV4cCI6MTczNTYxNzYwMCwibmJmIjoxNzM1NjE0MDAwLCJpYXQiOjE3MzU2MTQwMDAsInBsYW4iOiJwcm8iLCJwZXJtaXNzaW9ucyI6WyJyZWFkOmRhdGEiLCJ3cml0ZTpkYXRhIiwiZGVsZXRlOmRhdGEiXSwicm9sZXMiOlsiZGV2ZWxvcGVyIiwiYWRtaW4iXX0.5V4otSVZPipZFdQLe8qhzjj5s-rmh6SdZY75QW6Bmlk" }
+    }
+    result {
+      immediate { http_status: 200 }
+      has_header { key: "content-type" value: "application/json" }
+      body { exact: '{"valid":true,"message":"Token is valid"}' }
+    }
+  }
+}
+
+# A token past its exp claim (beyond the clock skew buffer) is rejected.
+test {
+  name: "VerifyExpiredToken"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/verify-token" }
+      header { key: "authorization" value: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQ1MSIsImV4cCI6MTczNTYxMDQwMCwibmJmIjoxNzM1NjA2ODAwLCJpYXQiOjE3MzU2MDY4MDAsInBsYW4iOiJwcm8iLCJwZXJtaXNzaW9ucyI6WyJyZWFkOmRhdGEiLCJ3cml0ZTpkYXRhIiwiZGVsZXRlOmRhdGEiXSwicm9sZXMiOlsiZGV2ZWxvcGVyIiwiYWRtaW4iXX0.D_Yi6LiZP0p9bLiJOX4N95zrvZTZSDxUmLY6QiLT8mc" }
+    }
+    result {
+      immediate { http_status: 401 }
+      has_header { key: "content-type" value: "application/json" }
+      body { exact: '{"valid":false,"message":"Token expired"}' }
+    }
+  }
+}
+
+# A token before its nbf claim (beyond the clock skew buffer) is rejected.
+test {
+  name: "VerifyNotYetValidToken"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/verify-token" }
+      header { key: "authorization" value: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQ1MSIsImV4cCI6MTczNTYyMTIwMCwibmJmIjoxNzM1NjE3NjAwLCJpYXQiOjE3MzU2MTc2MDAsInBsYW4iOiJwcm8iLCJwZXJtaXNzaW9ucyI6WyJyZWFkOmRhdGEiLCJ3cml0ZTpkYXRhIiwiZGVsZXRlOmRhdGEiXSwicm9sZXMiOlsiZGV2ZWxvcGVyIiwiYWRtaW4iXX0.FRNKbtfDfC0ox012msHfbaPQUNUV_nPp0SHLc2ZTBpc" }
+    }
+    result {
+      immediate { http_status: 401 }
+      has_header { key: "content-type" value: "application/json" }
+      body { exact: '{"valid":false,"message":"Token not yet valid"}' }
+    }
+  }
+}
+
+# A signature of the correct length that differs only in the last character
+# is rejected.
+test {
+  name: "VerifyTamperedToken"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/verify-token" }
+      header { key: "authorization" value: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQ1MSIsImV4cCI6MTczNTYxNzYwMCwibmJmIjoxNzM1NjE0MDAwLCJpYXQiOjE3MzU2MTQwMDAsInBsYW4iOiJwcm8iLCJwZXJtaXNzaW9ucyI6WyJyZWFkOmRhdGEiLCJ3cml0ZTpkYXRhIiwiZGVsZXRlOmRhdGEiXSwicm9sZXMiOlsiZGV2ZWxvcGVyIiwiYWRtaW4iXX0.5V4otSVZPipZFdQLe8qhzjj5s-rmh6SdZY75QW6BmlA" }
+    }
+    result {
+      immediate { http_status: 401 }
+      has_header { key: "content-type" value: "application/json" }
+      body { exact: '{"valid":false,"message":"Invalid signature"}' }
+    }
+  }
+}
+
+# Token verification requires an Authorization header.
+test {
+  name: "VerifyMissingAuthorization"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/verify-token" }
+    }
+    result {
+      immediate { http_status: 401 }
+      body { exact: 'Missing Authorization header' }
+    }
+  }
+}
+
+# A valid token on other requests forwards the user claims.
+test {
+  name: "ProtectedRequestWithValidToken"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/api/data" }
+      header { key: "authorization" value: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQ1MSIsImV4cCI6MTczNTYxNzYwMCwibmJmIjoxNzM1NjE0MDAwLCJpYXQiOjE3MzU2MTQwMDAsInBsYW4iOiJwcm8iLCJwZXJtaXNzaW9ucyI6WyJyZWFkOmRhdGEiLCJ3cml0ZTpkYXRhIiwiZGVsZXRlOmRhdGEiXSwicm9sZXMiOlsiZGV2ZWxvcGVyIiwiYWRtaW4iXX0.5V4otSVZPipZFdQLe8qhzjj5s-rmh6SdZY75QW6Bmlk" }
+    }
+    result {
+      has_header { key: "x-jwt-user" value: "user-451" }
+      has_header { key: "x-jwt-plan" value: "pro" }
+    }
+  }
+}
+
+# A malformed token on other requests is rejected.
+test {
+  name: "ProtectedRequestWithMalformedToken"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/api/data" }
+      header { key: "authorization" value: "Bearer not-a-jwt" }
+    }
+    result {
+      immediate { http_status: 401 }
+      body { exact: 'Unauthorized: Invalid token format' }
+    }
+  }
+}
+
+# Requests without a token pass through unchanged.
+test {
+  name: "RequestWithoutToken"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/api/data" }
+    }
+    result {
+      no_header { key: "x-jwt-user" }
+      no_header { key: "x-jwt-plan" }
+    }
+  }
+}
+
+# Requests without :path are rejected (fail closed).
+test {
+  name: "RequestMissingPath"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+    }
+    result {
+      immediate { http_status: 400 }
+      body { exact: 'Missing :path or :method header' }
+    }
   }
 }

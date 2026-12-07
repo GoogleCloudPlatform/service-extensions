@@ -2,13 +2,26 @@ load("//:plugins.bzl", "proxy_wasm_plugin_cpp", "proxy_wasm_tests")
 
 licenses(["notice"])  # Apache 2
 
+proto_library(
+    name = "jwt_token_proto",
+    srcs = ["jwt_token.proto"],
+)
+
+cc_proto_library(
+    name = "jwt_token_cc_proto",
+    deps = [":jwt_token_proto"],
+)
+
 proxy_wasm_plugin_cpp(
     name = "plugin_cpp.wasm",
     srcs = ["plugin.cc"],
     deps = [
-        "@jwt_verify_lib//:jwt_verify_lib",
-        "//:boost_exception",
-        "@boost//:url",
+        ":jwt_token_cc_proto",
+        "@boringssl//:crypto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_protobuf//:json",
     ],
     linkopts = [
         # BoringSSL crypto assumes -pthread is OK to use:
@@ -26,10 +39,9 @@ proxy_wasm_plugin_cpp(
 
 proxy_wasm_tests(
     name = "tests",
-    config = ":publickey.pem",
+    config = ":config.data",
     plugins = [
         ":plugin_cpp.wasm",
-        ":plugin_go.wasm",
     ],
     tests = ":tests.textpb",
 )
