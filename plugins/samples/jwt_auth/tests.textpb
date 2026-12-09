@@ -52,3 +52,71 @@ test {
     }
   }
 }
+# Missing :path header, forbidden request.
+test {
+  name: "MissingPath"
+  request_headers {
+    input {}
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - missing :path header.\n" }
+      log { regex: ".*Access forbidden - missing :path header.$" }
+    }
+  }
+}
+# Empty :path header, forbidden request.
+test {
+  name: "EmptyPath"
+  request_headers {
+    input {
+      header { key: ":path" value: "" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - missing :path header.\n" }
+      log { regex: ".*Access forbidden - missing :path header.$" }
+    }
+  }
+}
+# Malformed percent-escape in :path, forbidden request (no crash).
+test {
+  name: "MalformedPercentEscapePath"
+  request_headers {
+    input {
+      header { key: ":path" value: "/foo%ZZ?jwt=x" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - invalid URL.\n" }
+      log { regex: ".*Access forbidden - invalid URL.$" }
+    }
+  }
+}
+# Truncated percent-escape in :path, forbidden request (no crash).
+test {
+  name: "TruncatedPercentEscapePath"
+  request_headers {
+    input {
+      header { key: ":path" value: "/foo%A?jwt=x" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - invalid URL.\n" }
+      log { regex: ".*Access forbidden - invalid URL.$" }
+    }
+  }
+}
+# Control character in :path, forbidden request (no crash).
+test {
+  name: "ControlCharInPath"
+  request_headers {
+    input {
+      header { key: ":path" value: "/foo\x7f?jwt=x" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - invalid URL.\n" }
+      log { regex: ".*Access forbidden - invalid URL.$" }
+    }
+  }
+}
