@@ -84,6 +84,7 @@ Each plugin directory contains:
 | Plugin | Description | Languages |
 |--------|-------------|-----------|
 | [body_chunking](body_chunking/) | Demonstrates request and response body processing with chunking | C++ |
+| [mcp_translation](mcp_translation/) | Translates agent tool calls to Model Context Protocol (MCP) `tools/call` requests and returns the tool results | Rust |
 
 ## Language Support
 
@@ -139,6 +140,7 @@ bazelisk test --test_output=all //samples/...
 - add_request_header
 - overwrite_errcode
 - remove_cookie
+- mcp_translation
 
 ### Web Application Firewall
 - check_pii
