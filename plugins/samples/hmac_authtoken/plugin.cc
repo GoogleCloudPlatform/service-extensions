@@ -14,6 +14,7 @@
 
 // [START serviceextensions_plugin_hmac_authtoken]
 #include <openssl/hmac.h>
+#include <openssl/mem.h>
 
 #include <boost/url/parse.hpp>
 #include <boost/url/url.hpp>
@@ -55,7 +56,8 @@ class MyHttpContext : public Context {
     const std::string path = url->buffer();
     // Compare if the generated signature matches the token sent.
     // In this sample the signature is generated using the request :path.
-    if (computeHmacSignature(path) != token) {
+    const std::string expected = computeHmacSignature(path);
+    if (expected.empty() || !constantTimeEquals(expected, token)) {
       LOG_INFO("Access forbidden - invalid token.");
       sendLocalResponse(403, "", "Access forbidden - invalid token.\n", {});
       return FilterHeadersStatus::ContinueAndEndStream;
@@ -66,14 +68,22 @@ class MyHttpContext : public Context {
   }
 
  private:
+  bool constantTimeEquals(std::string_view a, std::string_view b) {
+    return a.size() == b.size() &&
+           CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+  }
+
   // Function to compute the HMAC signature.
   std::string computeHmacSignature(std::string_view data) {
     unsigned char result[EVP_MAX_MD_SIZE];
-    unsigned int len;
-    HMAC(EVP_sha256(), kSecretKey.c_str(), kSecretKey.length(),
-         reinterpret_cast<const unsigned char*>(std::string{data}.c_str()),
-         data.length(), result, &len);
-    return absl::BytesToHexString(std::string(result, result + len));
+    unsigned int len = 0;
+    if (HMAC(EVP_sha256(), kSecretKey.data(), kSecretKey.size(),
+             reinterpret_cast<const unsigned char*>(data.data()), data.size(),
+             result, &len) == nullptr) {
+      return "";
+    }
+    return absl::BytesToHexString(
+        absl::string_view(reinterpret_cast<const char*>(result), len));
   }
 };
 

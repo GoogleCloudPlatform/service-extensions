@@ -14,6 +14,7 @@
 
 // [START serviceextensions_plugin_hmac_token_validation]
 #include <openssl/hmac.h>
+#include <openssl/mem.h>
 #include <string>
 #include <vector>
 
@@ -115,7 +116,7 @@ public:
     }
     
     // 8. Reject request if HMAC signatures don't match
-    if (expected_hmac != token_hmac) {
+    if (!constantTimeEquals(expected_hmac, token_hmac)) {
       auto remote_addr = getRequestHeader("x-forwarded-for");
       std::string client_ip = remote_addr ? std::string(remote_addr->view()) : "unknown";
       sendLocalResponse(403, "", "Invalid HMAC", {});
@@ -127,6 +128,11 @@ public:
 
 private:
   HmacValidationRootContext* root_;
+
+  bool constantTimeEquals(std::string_view a, std::string_view b) {
+    return a.size() == b.size() &&
+           CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+  }
 
   // Computes HMAC-MD5 signature of the given message using the provided key.
   // Returns the signature as a lowercase hex string or empty string on error.

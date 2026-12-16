@@ -65,6 +65,10 @@ Derived from [`tests.textpb`](tests.textpb):
 | **WithHashAboveThresholdKeepTheSame** | Makes no changes when the user's hash is above the configured threshold. |
 | **WithAnotherPathKeepTheSame** | Makes no changes when the request path does not match the configured v1 path. |
 | **WithoutUserKeepTheSame** | Makes no changes because the required user query parameter is missing. |
+| **WithEmptyUserKeepTheSame** | Makes no changes when the `user` query parameter is empty. |
+| **WithoutPathHeaderKeepTheSame** | Makes no changes when the `:path` request header is absent. |
+| **WithMalformedQueryKeepTheSame** | Makes no changes when the request path contains a malformed query string. |
+| **WithLongUserHashBelowThresholdRedirectsToV2File** | Redirects to the v2 path for a long user ID whose hash is below the configured threshold. |
 
 ## Available Languages
 

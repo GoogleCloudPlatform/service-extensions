@@ -110,6 +110,22 @@ test {
     }
   }
 }
+# With an invalid hash of the same length as a valid HMAC (differs only in last char).
+test {
+  name: "WithInvalidHMACHashSameLength"
+  request_headers {
+    input {
+      header { key: "X-Forwarded-For" value: "<existing-values>,127.0.0.1,<load-balancer-ip>" }
+      header { key: ":path" value: "/somepage/otherpage" }
+      header { key: "Cookie" value: "SomeCookie=SomeValue; Authorization=MTI3LjAuMC4xLDE3MzU3MDA0MDAwMDAwMDAwMDA.MThmNzliYzBhMzA3YzhiMmI4OTFiMTQ0NzNhMmFhNjljYWVkNGVmMzYwY2NiNTRjZTU3YWY0MTczZGMwMGZkNQ" }
+    }
+    result {
+      immediate { http_status: 403 details: "" }
+      body { exact: "Access forbidden - invalid HMAC hash.\n" }
+      log { regex: ".*Access forbidden - invalid HMAC hash.$" }
+    }
+  }
+}
 # No cookie set, forbidden request.
 test {
   name: "NoCookie"

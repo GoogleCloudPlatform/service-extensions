@@ -15,6 +15,9 @@
 // [START serviceextensions_plugin_ab_testing]
 #include <boost/url/parse.hpp>
 #include <boost/url/url.hpp>
+#include <functional>
+#include <string>
+#include <string_view>
 
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -30,7 +33,11 @@ class MyHttpContext : public Context {
 
   FilterHeadersStatus onRequestHeaders(uint32_t headers,
                                        bool end_of_stream) override {
-    const auto path = getRequestHeader(":path")->view();
+    const auto path_header = getRequestHeader(":path");
+    if (!path_header) {
+      return FilterHeadersStatus::Continue;
+    }
+    const std::string_view path = path_header->view();
 
     // Checks if the current request is eligible to be served by v2 file.
     //
@@ -39,9 +46,9 @@ class MyHttpContext : public Context {
     // percentile. If the hash value is less than or equal to the percentile,
     // the request is served by the v2 file. Otherwise, it is served by the
     // original file.
-    const auto user = extractUserFromPath(path);
+    const std::string user = extractUserFromPath(path);
     if (absl::StartsWithIgnoreCase(path, a_path) && !user.empty() &&
-        (std::hash<std::string_view>{}(user) % 100 <= percentile)) {
+        (std::hash<std::string>{}(user) % 100 <= percentile)) {
       std::string new_path = absl::StrCat(b_path, path.substr(a_path.length()));
       replaceRequestHeader(":path", new_path);
     }
@@ -50,11 +57,15 @@ class MyHttpContext : public Context {
   }
 
  private:
-  static std::string_view extractUserFromPath(std::string_view path) {
+  static std::string extractUserFromPath(std::string_view path) {
     const boost::system::result<boost::urls::url_view> url =
         boost::urls::parse_relative_ref(path);
-    auto it = url->params().find("user");
-    if (it != url->params().end()) {
+    if (!url) {
+      return "";
+    }
+    const auto params = url->params();
+    auto it = params.find("user");
+    if (it != params.end()) {
       return (*it).value;
     }
     return "";

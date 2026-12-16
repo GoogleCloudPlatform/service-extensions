@@ -1,4 +1,5 @@
 env {
+  time_secs: 1717000150
   log_level: DEBUG
   log_path: "/dev/stdout"
 }
@@ -71,6 +72,36 @@ test {
     }
     result {
       immediate { http_status: 403 }
+      body { exact: "Token expired" }
+    }
+  }
+}
+
+test {
+  name: "Valid_HMAC_Token"
+  request_headers {
+    input {
+      header { key: ":path" value: "/api" }
+      header { key: ":method" value: "GET" }
+      header { key: "authorization" value: "HMAC 1717000000:ddb88d58f765e7bc0bd31de2f974b3c9" }
+    }
+    result {
+      has_header { key: ":path" value: "/api" }
+    }
+  }
+}
+
+test {
+  name: "Invalid_HMAC_Same_Length"
+  request_headers {
+    input {
+      header { key: ":path" value: "/api" }
+      header { key: ":method" value: "GET" }
+      header { key: "authorization" value: "HMAC 1717000000:ddb88d58f765e7bc0bd31de2f974b3c0" }
+    }
+    result {
+      immediate { http_status: 403 }
+      body { exact: "Invalid HMAC" }
     }
   }
 }

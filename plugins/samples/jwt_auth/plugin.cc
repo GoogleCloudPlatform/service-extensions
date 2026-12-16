@@ -51,37 +51,48 @@ class MyHttpContext : public Context {
   FilterHeadersStatus onRequestHeaders(uint32_t headers,
                                        bool end_of_stream) override {
     const auto path = getRequestHeader(":path");
-    if (path && path->size() > 0) {
-      boost::system::result<boost::urls::url> url =
-          boost::urls::parse_uri_reference(path->view());
-      auto it = url->params().find("jwt");
-      // Check if the JWT token exists.
-      if (it == url->params().end()) {
-        LOG_INFO("Access forbidden - missing token.");
-        sendLocalResponse(403, "", "Access forbidden - missing token.\n", {});
-        return FilterHeadersStatus::ContinueAndEndStream;
-      }
-
-      google::jwt_verify::Jwt jwt;
-      // Check if the JWT token is valid.
-      if (jwt.parseFromString((*it).value) != google::jwt_verify::Status::Ok) {
-        LOG_INFO("Access forbidden - invalid token.");
-        sendLocalResponse(403, "", "Access forbidden - invalid token.\n", {});
-        return FilterHeadersStatus::ContinueAndEndStream;
-      }
-
-      // Check if the JWT is allowed.
-      const auto status = google::jwt_verify::verifyJwt(jwt, *root_->jwks());
-      if (status != google::jwt_verify::Status::Ok) {
-        LOG_INFO("Access forbidden.");
-        sendLocalResponse(403, "", "Access forbidden.\n", {});
-        return FilterHeadersStatus::ContinueAndEndStream;
-      }
-
-      // Strip the JWT from the URL after validation.
-      url->params().erase(it);
-      replaceRequestHeader(":path", url->buffer());
+    if (!path || path->size() == 0) {
+      LOG_WARN("Access forbidden - missing :path header.");
+      sendLocalResponse(403, "", "Access forbidden - missing :path header.\n",
+                        {});
+      return FilterHeadersStatus::ContinueAndEndStream;
     }
+
+    boost::system::result<boost::urls::url> url =
+        boost::urls::parse_uri_reference(path->view());
+    if (!url) {
+      LOG_WARN("Access forbidden - invalid URL.");
+      sendLocalResponse(403, "", "Access forbidden - invalid URL.\n", {});
+      return FilterHeadersStatus::ContinueAndEndStream;
+    }
+
+    auto it = url->params().find("jwt");
+    // Check if the JWT token exists.
+    if (it == url->params().end()) {
+      LOG_INFO("Access forbidden - missing token.");
+      sendLocalResponse(403, "", "Access forbidden - missing token.\n", {});
+      return FilterHeadersStatus::ContinueAndEndStream;
+    }
+
+    google::jwt_verify::Jwt jwt;
+    // Check if the JWT token is valid.
+    if (jwt.parseFromString((*it).value) != google::jwt_verify::Status::Ok) {
+      LOG_INFO("Access forbidden - invalid token.");
+      sendLocalResponse(403, "", "Access forbidden - invalid token.\n", {});
+      return FilterHeadersStatus::ContinueAndEndStream;
+    }
+
+    // Check if the JWT is allowed.
+    const auto status = google::jwt_verify::verifyJwt(jwt, *root_->jwks());
+    if (status != google::jwt_verify::Status::Ok) {
+      LOG_INFO("Access forbidden.");
+      sendLocalResponse(403, "", "Access forbidden.\n", {});
+      return FilterHeadersStatus::ContinueAndEndStream;
+    }
+
+    // Strip the JWT from the URL after validation.
+    url->params().erase(it);
+    replaceRequestHeader(":path", url->buffer());
 
     return FilterHeadersStatus::Continue;
   }
