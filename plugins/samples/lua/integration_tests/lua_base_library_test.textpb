@@ -1,23 +1,32 @@
-env {
-  log_path: "/dev/stdout"
-}
-
+env { log_path: "/dev/stdout" }
 test {
   name: "LuaBaseLibraryTest"
   request_headers {
-    input {
-      content: "GET / HTTP/1.1\r\n\r\n"
-    }
+    input { content: "GET / HTTP/1.1\r\n\r\n" }
     result {
-      log { regex: ".*LUA_TEST base library loads and evaluates correct numbers: PASS.*" }
-      log { regex: ".*LUA_TEST table library validates operations: PASS.*" }
-      log { regex: ".*LUA_TEST string library formats and structures: PASS.*" }
-      log { regex: ".*LUA_TEST math library performs calculations: PASS.*" }
-      log { regex: ".*LUA_TEST blocked base functions panic properly: PASS.*" }
-      log { regex: ".*LUA_TEST io library functions are completely isolated: PASS.*" }
-      log { regex: ".*LUA_TEST os library functions are completely isolated: PASS.*" }
-      log { regex: ".*LUA_TEST complex iterations between modules evaluate: PASS.*" }
-      log { regex: ".*LUA_TEST string limits overflow panic properly: PASS.*" }
+      log { regex: ".*LUA_TEST base library on request evaluates arithmetic: PASS.*" }
+      log { regex: ".*LUA_TEST table library on request inserts elements: PASS.*" }
+      log { regex: ".*LUA_TEST string library on request finds substring: PASS.*" }
+      log { regex: ".*LUA_TEST math library on request computes sqrt: PASS.*" }
+      log { regex: ".*LUA_TEST dofile on request is blocked: PASS.*" }
+      log { regex: ".*LUA_TEST io library on request is isolated: PASS.*" }
+      log { regex: ".*LUA_TEST os library on request is isolated: PASS.*" }
+      log { regex: ".*LUA_TEST loop iteration on request evaluates modulo: PASS.*" }
+      log { regex: ".*LUA_TEST string library on request aborts on rep overflow: PASS.*" }
+    }
+  }
+  response_headers {
+    input { content: "HTTP/1.1 200 OK\r\n\r\n" }
+    result {
+      log { regex: ".*LUA_TEST base library on response evaluates arithmetic: PASS.*" }
+      log { regex: ".*LUA_TEST table library on response inserts elements: PASS.*" }
+      log { regex: ".*LUA_TEST string library on response finds substring: PASS.*" }
+      log { regex: ".*LUA_TEST math library on response computes sqrt: PASS.*" }
+      log { regex: ".*LUA_TEST dofile on response is blocked: PASS.*" }
+      log { regex: ".*LUA_TEST io library on response is isolated: PASS.*" }
+      log { regex: ".*LUA_TEST os library on response is isolated: PASS.*" }
+      log { regex: ".*LUA_TEST loop iteration on response evaluates modulo: PASS.*" }
+      log { regex: ".*LUA_TEST string library on response aborts on rep overflow: PASS.*" }
     }
   }
 }
