@@ -1,0 +1,66 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package serviceextensions.drafting_jwt_token;
+
+// Plugin configuration, supplied as JSON (see config.data).
+message JwtConfig {
+  // HMAC-SHA256 signing key.
+  string secret_key = 1;
+  // Token lifetime used when the request does not override it.
+  int32 default_expiration_minutes = 2;
+  // Entitlements keyed by user ID.
+  map<string, Entitlements> data = 3;
+}
+
+// Public claims added to a user's tokens.
+message Entitlements {
+  string plan = 1;
+  repeated string permissions = 2;
+  repeated string roles = 3;
+}
+
+// JOSE header of the generated tokens.
+message JwtHeader {
+  string alg = 1;
+  string typ = 2;
+}
+
+// JWT payload. Timestamps are uint32 because proto3 JSON writes 64-bit
+// integers as strings, while RFC 7519 requires NumericDate to be a number.
+message JwtClaims {
+  string sub = 1;
+  uint32 exp = 2;
+  uint32 nbf = 3;
+  uint32 iat = 4;
+  string plan = 5;
+  repeated string permissions = 6;
+  repeated string roles = 7;
+}
+
+// Response body of the token generation endpoint.
+message TokenResponse {
+  string token = 1;
+  int32 expires_in = 2;
+  string token_type = 3;
+}
+
+// Response body of the token verification endpoint.
+message VerifyResponse {
+  // Explicit presence so that "valid": false is serialized.
+  optional bool valid = 1;
+  string message = 2;
+}
