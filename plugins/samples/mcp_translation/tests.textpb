@@ -1,0 +1,502 @@
+test {
+  name: "ToolCallIsTranslatedToMcpRequest"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+      header { key: "content-length" value: "26" }
+      header { key: "accept-encoding" value: "gzip, deflate" }
+      header {
+        key: "traceparent"
+        value: "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+      }
+      header { key: "x-conversation-id" value: "conv-123" }
+      header { key: "x-user-id" value: "user-abc" }
+    }
+    result {
+      has_header { key: ":path" value: "/mcp" }
+      has_header { key: "accept" value: "application/json, text/event-stream" }
+      has_header { key: "mcp-protocol-version" value: "2026-07-28" }
+      has_header { key: "mcp-method" value: "tools/call" }
+      has_header { key: "mcp-name" value: "get_weather" }
+      has_header { key: "accept-encoding" value: "identity" }
+      has_header {
+        key: "traceparent"
+        value: "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+      }
+      no_header { key: "content-length" }
+      no_header { key: "x-conversation-id" }
+      no_header { key: "x-user-id" }
+    }
+  }
+  request_body {
+    input { content: "{\"location\":\"Seattle, WA\"}" }
+    result {
+      body {
+        regex: "\\{\"jsonrpc\":\"2\\.0\",\"id\":\"[0-9a-f-]{36}\",\"method\":\"tools/call\",\"params\":\\{\"name\":\"get_weather\",\"arguments\":\\{\"location\":\"Seattle, WA\"\\},\"_meta\":\\{\"com\\.example/conversationId\":\"conv-123\",\"com\\.example/userId\":\"user-abc\",\"io\\.modelcontextprotocol/clientCapabilities\":\\{\\},\"io\\.modelcontextprotocol/clientInfo\":\\{\"name\":\"service-extensions-mcp-translation\",\"version\":\"1\\.0\\.0\"\\},\"io\\.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"traceparent\":\"00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01\"\\}\\}\\}"
+      }
+    }
+  }
+}
+
+test {
+  name: "ToolCallWithoutContextHeaders"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_time?verbose=true" }
+      header { key: "content-type" value: "Application/JSON; charset=utf-8" }
+    }
+    result {
+      has_header { key: ":path" value: "/mcp" }
+      has_header { key: "content-type" value: "application/json" }
+      has_header { key: "mcp-name" value: "get_time" }
+    }
+  }
+  request_body {
+    input { content: "{}" }
+    result {
+      body {
+        regex: "\\{\"jsonrpc\":\"2\\.0\",\"id\":\"[0-9a-f-]{36}\",\"method\":\"tools/call\",\"params\":\\{\"name\":\"get_time\",\"arguments\":\\{\\},\"_meta\":\\{\"io\\.modelcontextprotocol/clientCapabilities\":\\{\\},\"io\\.modelcontextprotocol/clientInfo\":\\{\"name\":\"service-extensions-mcp-translation\",\"version\":\"1\\.0\\.0\"\\},\"io\\.modelcontextprotocol/protocolVersion\":\"2026-07-28\"\\}\\}\\}"
+      }
+    }
+  }
+}
+
+test {
+  name: "McpClientRequestPassesThrough"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/mcp" }
+      header { key: "content-type" value: "application/json" }
+      header { key: "mcp-method" value: "tools/list" }
+    }
+    result {
+      has_header { key: ":path" value: "/mcp" }
+      has_header { key: "mcp-method" value: "tools/list" }
+      no_header { key: "mcp-name" }
+    }
+  }
+  request_body {
+    input { content: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" }
+    result {
+      body { exact: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "application/json" }
+      header { key: "content-length" value: "70" }
+    }
+    result {
+      has_header { key: "content-length" value: "70" }
+    }
+  }
+  response_body {
+    input { content: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"tools\":[]}}" }
+    result {
+      body { exact: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"tools\":[]}}" }
+    }
+  }
+}
+
+test {
+  name: "NonPostToolRequestPassesThrough"
+  request_headers {
+    input {
+      header { key: ":method" value: "GET" }
+      header { key: ":path" value: "/tools/get_weather" }
+    }
+    result {
+      has_header { key: ":path" value: "/tools/get_weather" }
+      no_header { key: "mcp-method" }
+    }
+  }
+}
+
+test {
+  name: "InvalidToolNameIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get%20weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+    result {
+      immediate { http_status: 400 }
+      has_header { key: "content-type" value: "application/json" }
+      has_header { key: "x-mcp-filter-error" value: "true" }
+      body {
+        exact: "{\"error\":{\"code\":\"MCP_INVALID_TOOL_NAME\",\"message\":\"Tool name must be 1 to 128 characters from A-Z, a-z, 0-9, '_', '-' and '.'\"}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "NonJsonRequestIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "text/plain" }
+    }
+    result {
+      immediate { http_status: 415 }
+      has_header { key: "x-mcp-filter-error" value: "true" }
+      body {
+        exact: "{\"error\":{\"code\":\"MCP_UNSUPPORTED_MEDIA_TYPE\",\"message\":\"Tool arguments must be sent as application/json\"}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "EmptyRequestBodyIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  request_body {
+    input { content: "" }
+    result {
+      # The plugin tester cannot check immediate responses sent from the
+      # request body callback, so the test checks the rejection log.
+      log { regex: "Rejecting tool call with MCP_EMPTY_REQUEST_BODY: .*" }
+    }
+  }
+}
+
+test {
+  name: "InvalidJsonRequestBodyIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  request_body {
+    input { content: "{\"location\":" }
+    result {
+      # The plugin tester cannot check immediate responses sent from the
+      # request body callback, so the test checks the rejection log.
+      log { regex: "Rejecting tool call with MCP_REQUEST_PARSE_ERROR: .*" }
+    }
+  }
+}
+
+test {
+  name: "NonObjectArgumentsAreRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  request_body {
+    input { content: "[\"Seattle, WA\"]" }
+    result {
+      # The plugin tester cannot check immediate responses sent from the
+      # request body callback, so the test checks the rejection log.
+      log { regex: "Rejecting tool call with MCP_INVALID_ARGUMENTS: .*" }
+    }
+  }
+}
+
+test {
+  name: "JsonResultIsReturnedToAgent"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  request_body {
+    input { content: "{\"location\":\"Seattle, WA\"}" }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "application/json" }
+      header { key: "content-length" value: "276" }
+    }
+    result {
+      has_header { key: ":status" value: "200" }
+      has_header { key: "content-type" value: "application/json" }
+      no_header { key: "content-length" }
+    }
+  }
+  response_body {
+    input {
+      content: "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"Sunny, 22C\"}],\"structuredContent\":{\"temperature\":22,\"conditions\":\"Sunny\"},\"isError\":false,\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"weather-server\",\"version\":\"2.1.0\"}}}}"
+    }
+    result {
+      body {
+        exact: "{\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"weather-server\",\"version\":\"2.1.0\"}},\"content\":[{\"text\":\"Sunny, 22C\",\"type\":\"text\"}],\"isError\":false,\"structuredContent\":{\"conditions\":\"Sunny\",\"temperature\":22}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "EventStreamResultIsReturnedToAgent"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "text/event-stream" }
+    }
+    result {
+      has_header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_body {
+    input {
+      content: ": keep-alive\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"p1\",\"progress\":50,\"total\":100}}\n\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\r\ndata: \"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"Sunny, 22C\"}]}}\r\n"
+    }
+    result {
+      body { exact: "{\"content\":[{\"text\":\"Sunny, 22C\",\"type\":\"text\"}]}" }
+    }
+  }
+}
+
+test {
+  name: "ResultWithoutResultTypeIsComplete"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_body {
+    input {
+      content: "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Sunny, 22C\"}]}}"
+    }
+    result {
+      body { exact: "{\"content\":[{\"text\":\"Sunny, 22C\",\"type\":\"text\"}]}" }
+    }
+  }
+}
+
+test {
+  name: "ProtocolErrorIsReturnedToAgent"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "400" }
+      header { key: "content-type" value: "application/json" }
+    }
+    result {
+      has_header { key: ":status" value: "400" }
+    }
+  }
+  response_body {
+    input {
+      content: "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2025-11-25\"],\"requested\":\"2026-07-28\"}}}"
+    }
+    result {
+      body {
+        exact: "{\"error\":{\"code\":\"MCP_PROTOCOL_ERROR\",\"message\":\"MCP server returned an error\",\"details\":{\"code\":-32022,\"data\":{\"requested\":\"2026-07-28\",\"supported\":[\"2025-11-25\"]},\"message\":\"Unsupported protocol version\"}}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "InputRequiredResultIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_body {
+    input {
+      content: "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"resultType\":\"input_required\",\"requestState\":\"eyJzdGVwIjoxfQ\"}}"
+    }
+    result {
+      body {
+        exact: "{\"error\":{\"code\":\"MCP_INPUT_REQUIRED\",\"message\":\"MCP server returned an input_required result, which this plugin does not support\",\"details\":{\"requestState\":\"eyJzdGVwIjoxfQ\",\"resultType\":\"input_required\"}}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "UnknownResultTypeIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_body {
+    input {
+      content: "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"resultType\":\"task\",\"taskId\":\"t-1\"}}"
+    }
+    result {
+      body {
+        exact: "{\"error\":{\"code\":\"MCP_INVALID_RESPONSE\",\"message\":\"MCP result has an unsupported resultType\"}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "ResponseWithoutResultIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_body {
+    input { content: "{\"jsonrpc\":\"2.0\",\"id\":\"1\"}" }
+    result {
+      body {
+        exact: "{\"error\":{\"code\":\"MCP_INVALID_RESPONSE\",\"message\":\"MCP response has no result object\"}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "EventStreamWithoutResponseIsRejected"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "200" }
+      header { key: "content-type" value: "text/event-stream" }
+    }
+  }
+  response_body {
+    input {
+      content: "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"p1\",\"progress\":50}}\n\n"
+    }
+    result {
+      body {
+        exact: "{\"error\":{\"code\":\"MCP_RESPONSE_PARSE_ERROR\",\"message\":\"MCP server stream has no JSON-RPC response\"}}"
+      }
+    }
+  }
+}
+
+test {
+  name: "NonJsonRpcResponsePassesThrough"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "401" }
+      header { key: "content-type" value: "application/json" }
+      header {
+        key: "www-authenticate"
+        value: "Bearer error=\"invalid_token\""
+      }
+    }
+    result {
+      has_header {
+        key: "www-authenticate"
+        value: "Bearer error=\"invalid_token\""
+      }
+    }
+  }
+  response_body {
+    input {
+      content: "{\"error\":\"invalid_token\",\"error_description\":\"The access token expired\"}"
+    }
+    result {
+      body {
+        exact: "{\"error\":\"invalid_token\",\"error_description\":\"The access token expired\"}"
+      }
+    }
+  }
+}
+
+test {
+  name: "NonJsonResponsePassesThrough"
+  request_headers {
+    input {
+      header { key: ":method" value: "POST" }
+      header { key: ":path" value: "/tools/get_weather" }
+      header { key: "content-type" value: "application/json" }
+    }
+  }
+  response_headers {
+    input {
+      header { key: ":status" value: "401" }
+      header { key: "content-type" value: "text/plain" }
+      header { key: "content-length" value: "12" }
+    }
+    result {
+      has_header { key: "content-type" value: "text/plain" }
+      has_header { key: "content-length" value: "12" }
+    }
+  }
+  response_body {
+    input { content: "Unauthorized" }
+    result {
+      body { exact: "Unauthorized" }
+    }
+  }
+}
