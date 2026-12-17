@@ -295,6 +295,7 @@ def aliases(
 _NORMAL_DEPENDENCIES = {
     "bazel/cargo": {
         _COMMON_CONDITION: {
+            "base64": Label("@cu__base64-0.22.1//:base64"),
             "cookie": Label("@cu__cookie-0.16.2//:cookie"),
             "hex": Label("@cu__hex-0.4.3//:hex"),
             "hmac": Label("@cu__hmac-0.12.1//:hmac"),
@@ -412,6 +413,16 @@ def crate_repositories():
         urls = ["https://static.crates.io/crates/aho-corasick/1.1.3/download"],
         strip_prefix = "aho-corasick-1.1.3",
         build_file = Label("@//bazel/cargo/remote:BUILD.aho-corasick-1.1.3.bazel"),
+    )
+
+    maybe(
+        http_archive,
+        name = "cu__base64-0.22.1",
+        sha256 = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6",
+        type = "tar.gz",
+        urls = ["https://static.crates.io/crates/base64/0.22.1/download"],
+        strip_prefix = "base64-0.22.1",
+        build_file = Label("@//bazel/cargo/remote:BUILD.base64-0.22.1.bazel"),
     )
 
     maybe(
@@ -1405,6 +1416,7 @@ def crate_repositories():
     )
 
     return [
+        struct(repo = "cu__base64-0.22.1", is_dev_dep = False),
         struct(repo = "cu__cookie-0.16.2", is_dev_dep = False),
         struct(repo = "cu__hex-0.4.3", is_dev_dep = False),
         struct(repo = "cu__hmac-0.12.1", is_dev_dep = False),
